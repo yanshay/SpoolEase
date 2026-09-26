@@ -262,11 +262,14 @@ where
 
         let mut pasv_result = Self::parse_pasv(&response.string)?;
 
-        if pasv_result.0.octets() == [0, 0, 0, 0] {
-            let control_endpoint: IpEndpoint = self.ftp_endpoint.clone().into();
-            if let IpAddress::Ipv4(octets) = control_endpoint.addr {
-                pasv_result.0 = octets;
-            }
+        // Ignore the PASV IP and reuse the control host (curl's --ftp-skip-pasv-ip
+        // default). Behind a proxy/NAT the PASV IP is the printer's real LAN IP,
+        // so connecting there makes the data connection come from a different
+        // source IP than the control one and vsftpd rejects it with
+        // "425 Security: Bad IP connecting".
+        let control_endpoint: IpEndpoint = self.ftp_endpoint.clone().into();
+        if let IpAddress::Ipv4(octets) = control_endpoint.addr {
+            pasv_result.0 = octets;
         }
 
         let _response = self.control_transaction("PBSZ 0\r\n").await?;
