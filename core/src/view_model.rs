@@ -1579,6 +1579,16 @@ impl ViewModel {
             .unwrap()
             .global::<crate::app::AppBackend>()
             .on_load_staging(move |spool_id| moved_view_model.borrow().ui_load_staging(&spool_id));
+
+        let moved_view_model = self.view_model.as_ref().unwrap().clone();
+        self.ui_weak
+            .unwrap()
+            .global::<crate::app::AppBackend>()
+            .on_save_side_slot_group(move |displayed_group_id, last_external_group_id| {
+                moved_view_model
+                    .borrow()
+                    .ui_save_side_slot_group(&displayed_group_id, &last_external_group_id);
+            });
     }
 
     fn perform_select_printer(moved_ui: slint::Weak<crate::app::AppWindow>, moved_view_model: Rc<RefCell<ViewModel>>, selected_printer_id: String) {
@@ -1593,8 +1603,11 @@ impl ViewModel {
             return;
         };
         let selected_ui_index = borrowed_view_model.ui_index_for_printer_id(&printer_id).unwrap_or(-1);
-        if borrowed_view_model.ui_selected_printer_id.as_ref() != Some(&printer_id) {
+        let printer_changed = borrowed_view_model.ui_selected_printer_id.as_ref() != Some(&printer_id);
+        if printer_changed {
             ui_app_state.set_toolchanger_show_other(false);
+            ui_app_state.set_displayed_side_slot_group(0);
+            ui_app_state.set_last_external_side_slot_group(0);
         }
         ui_app_state.invoke_set_curr_printer(selected_ui_index);
         borrowed_view_model.ui_selected_printer_id = Some(printer_id);
@@ -1602,6 +1615,9 @@ impl ViewModel {
             error!("Failed to select printer at index {manager_index}: {err:?}");
         }
         borrowed_view_model.update_slot_groups_from_selected_printer();
+        if printer_changed {
+            borrowed_view_model.apply_saved_side_slot_group_selection();
+        }
     }
 
     fn selected_manager_index(&self) -> Option<usize> {
@@ -1817,11 +1833,16 @@ impl ViewModel {
             .filter(|group| group.kind != UiSlotGroupKind::External)
             .cloned()
             .collect::<Vec<_>>();
-        let external_groups = groups
-            .iter()
-            .filter(|group| group.kind == UiSlotGroupKind::External)
-            .cloned()
-            .collect::<Vec<_>>();
+        let external_groups = groups.iter().filter(|group| group.kind == UiSlotGroupKind::External);
+        // Single-slot changers (AMS-HT) can also be rotated into the side panel, but only alongside an external slot
+        let side_groups = if external_groups.clone().next().is_some() {
+            external_groups
+                .chain(groups.iter().filter(|group| group.kind == UiSlotGroupKind::InternalChanger && group.slots.row_count() == 1))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let ui = self.ui_weak.unwrap();
         let ui_app_state = ui.global::<crate::app::AppState>();
         let main_group_id = ui_app_state.get_toolchanger_main_group_id();
@@ -1843,13 +1864,93 @@ impl ViewModel {
         framework::metrics::mark_ui_redraw_requested();
         ui_app_state.set_slot_groups(slint::ModelRc::from(Rc::new(slint::VecModel::from(groups))));
         ui_app_state.set_primary_slot_groups(slint::ModelRc::from(Rc::new(slint::VecModel::from(primary_groups))));
-        ui_app_state.set_external_slot_groups(slint::ModelRc::from(Rc::new(slint::VecModel::from(external_groups))));
-
+        ui_app_state.set_side_slot_groups(slint::ModelRc::from(Rc::new(slint::VecModel::from(side_groups))));
         if ui_app_state.get_selected_primary_slot_group() >= ui_app_state.get_primary_slot_groups().row_count() as i32 {
             ui_app_state.set_selected_primary_slot_group(0);
         }
-        if ui_app_state.get_displayed_external_slot_group() >= ui_app_state.get_external_slot_groups().row_count() as i32 {
-            ui_app_state.set_displayed_external_slot_group(0);
+        self.apply_saved_side_slot_group_selection();
+    }
+
+    fn ui_save_side_slot_group(&self, displayed_group_id: &SharedString, last_external_group_id: &SharedString) {
+        let Some(printer_id) = &self.ui_selected_printer_id else {
+            return;
+        };
+        if displayed_group_id.is_empty() {
+            return;
+        }
+        let selection = crate::app_config::SideSlotGroupSelection {
+            displayed_group_id: displayed_group_id.to_string(),
+            last_external_group_id: last_external_group_id.to_string(),
+        };
+        if let Err(err) = self
+            .app_config
+            .borrow_mut()
+            .set_side_slot_group_selection(printer_id.0.clone(), selection)
+        {
+            error!("Failed to save side slot group selection: {err:?}");
+        }
+    }
+
+    fn apply_saved_side_slot_group_selection(&self) {
+        let ui = self.ui_weak.unwrap();
+        let ui_app_state = ui.global::<crate::app::AppState>();
+        let side_groups = ui_app_state.get_side_slot_groups();
+        let side_count = side_groups.row_count();
+
+        let saved = self
+            .ui_selected_printer_id
+            .as_ref()
+            .and_then(|printer_id| self.app_config.borrow().side_slot_group_selection(&printer_id.0).cloned());
+
+        if let Some(saved) = saved {
+            let displayed_idx = (0..side_count).find(|&idx| {
+                side_groups
+                    .row_data(idx)
+                    .is_some_and(|group| group.id.as_str() == saved.displayed_group_id)
+            });
+
+            if let Some(displayed_idx) = displayed_idx
+                && let Some(displayed_group) = side_groups.row_data(displayed_idx)
+            {
+                ui_app_state.set_displayed_side_slot_group(displayed_idx as i32);
+                if displayed_group.kind == UiSlotGroupKind::External {
+                    ui_app_state.set_last_external_side_slot_group(displayed_idx as i32);
+                } else {
+                    let last_external_idx = (0..side_count).find(|&idx| {
+                        side_groups
+                            .row_data(idx)
+                            .is_some_and(|group| group.kind == UiSlotGroupKind::External && group.id.as_str() == saved.last_external_group_id)
+                    });
+                    ui_app_state.set_last_external_side_slot_group(last_external_idx.unwrap_or(0) as i32);
+
+                    let primary_groups = ui_app_state.get_primary_slot_groups();
+                    let selected_primary = ui_app_state.get_selected_primary_slot_group();
+                    let primary_clashes = selected_primary >= 0
+                        && primary_groups
+                            .row_data(selected_primary as usize)
+                            .is_some_and(|group| group.id == displayed_group.id);
+                    if primary_clashes {
+                        let fallback_primary = (0..primary_groups.row_count())
+                            .find(|&idx| primary_groups.row_data(idx).is_some_and(|group| group.id != displayed_group.id))
+                            .unwrap_or(0);
+                        ui_app_state.set_selected_primary_slot_group(fallback_primary as i32);
+                    }
+                }
+                return;
+            }
+        }
+
+        let current_displayed = ui_app_state.get_displayed_side_slot_group();
+        if current_displayed < 0 || current_displayed >= side_count as i32 {
+            ui_app_state.set_displayed_side_slot_group(0);
+        }
+        let last_external_idx = ui_app_state.get_last_external_side_slot_group();
+        let last_external_valid = last_external_idx >= 0
+            && side_groups
+                .row_data(last_external_idx as usize)
+                .is_some_and(|group| group.kind == UiSlotGroupKind::External);
+        if !last_external_valid {
+            ui_app_state.set_last_external_side_slot_group(0);
         }
     }
 

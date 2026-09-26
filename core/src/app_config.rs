@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use derivative::Derivative;
 use embassy_net::Ipv4Address;
+use hashbrown::HashMap;
 use serde::{Deserialize, Deserializer, Serializer};
 
 use framework::prelude::*;
@@ -43,6 +44,7 @@ const DEVICE_CERTIFICATE_CONFIG_KEY: &str = "device_certificate";
 const BACKUP_CONFIG_KEY: &str = "backup_config";
 const BACKUP_STATUS_KEY: &str = "backup_status";
 const FEATURE_SETTINGS_KEY: &str = "feature_settings";
+const SIDE_SLOT_GROUPS_CONFIG_KEY: &str = "side_slot_groups";
 
 pub const API_TOKEN_NAME_MAX_LEN: usize = 32;
 const API_TOKEN_PREFIX: &str = "spe_api_v1";
@@ -118,6 +120,13 @@ impl ScanAutoWeighSettings {
 pub struct BackupStatus {
     #[serde(default)]
     pub last_backup_date_time: Option<i64>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SideSlotGroupSelection {
+    pub displayed_group_id: String,
+    #[serde(default)]
+    pub last_external_group_id: String,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -697,6 +706,7 @@ pub struct AppConfig {
     pub backup_config: BackupConfig,
     pub backup_status: BackupStatus,
     feature_settings: FeatureSettings,
+    pub side_slot_groups: HashMap<String, SideSlotGroupSelection>,
     active_device_certificate_hash: Option<String>,
     pub root_redirect: String,
 }
@@ -815,6 +825,7 @@ impl AppConfig {
             backup_config: BackupConfig::default(),
             backup_status: BackupStatus::default(),
             feature_settings: FeatureSettings::default(),
+            side_slot_groups: HashMap::new(),
             active_device_certificate_hash: None,
             root_redirect: "/config".to_string(),
         }
@@ -927,6 +938,13 @@ impl AppConfig {
             && let Ok(calibration_config) = serde_json::from_str::<LoadCellCalibrationConfig>(&calibration_store)
         {
             self.configured_local_scale_calibration = Some(calibration_config);
+        }
+
+        let config = self.framework.borrow_mut().fetch(String::from(SIDE_SLOT_GROUPS_CONFIG_KEY));
+        if let Ok(Some(side_slot_groups_store)) = config
+            && let Ok(side_slot_groups) = serde_json::from_str::<HashMap<String, SideSlotGroupSelection>>(&side_slot_groups_store)
+        {
+            self.side_slot_groups = side_slot_groups;
         }
 
         let mut section = String::from("");
@@ -1383,6 +1401,27 @@ impl AppConfig {
             let store = serde_json::to_string(backup_status).unwrap();
             self.framework.borrow().store(BACKUP_STATUS_KEY.to_string(), store)?;
         }
+        Ok(())
+    }
+
+    pub fn side_slot_group_selection(&self, printer_id: &str) -> Option<&SideSlotGroupSelection> {
+        self.side_slot_groups.get(printer_id)
+    }
+
+    pub fn set_side_slot_group_selection(
+        &mut self,
+        printer_id: String,
+        selection: SideSlotGroupSelection,
+    ) -> Result<(), sequential_storage::Error<esp_storage::FlashStorageError>> {
+        if self.side_slot_groups.get(&printer_id) == Some(&selection) {
+            return Ok(());
+        }
+
+        let mut next = self.side_slot_groups.clone();
+        next.insert(printer_id, selection);
+        let store = serde_json::to_string(&next).unwrap();
+        self.framework.borrow().store(SIDE_SLOT_GROUPS_CONFIG_KEY.to_string(), store)?;
+        self.side_slot_groups = next;
         Ok(())
     }
 

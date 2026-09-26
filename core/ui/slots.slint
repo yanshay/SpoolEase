@@ -8,7 +8,7 @@ export component Slots inherits HorizontalLayout {
     spacing: AppConsts.trays-spacing;
 
     property <bool> use-one-line-slots: AppState.printer-display-layout == UiPrinterDisplayLayout.OneLineSlots
-        && AppState.primary-slot-groups.length <= 1 && AppState.external-slot-groups.length == 0;
+        && AppState.primary-slot-groups.length <= 1 && AppState.side-slot-groups.length == 0;
 
     if AppState.printer-display-layout != UiPrinterDisplayLayout.BambuToolchanger && !use-one-line-slots: StandardSlotGroups {
         width: parent.width;
