@@ -508,6 +508,8 @@ impl BambuPrinter {
             self.subtask_name = print.subtask_name.clone();
         }
 
+        self.running_print_pickup.update_from(print);
+
         if print.stg_cur.is_some() {
             self.stg_cur = print.stg_cur;
         }
@@ -1056,6 +1058,7 @@ impl BambuPrinter {
                     change_made |= self.clear_snapshot_slots_used_in_print();
                 }
             }
+            change_made |= self.try_pick_up_running_print();
         }
         (change_made, removed_tags)
     }

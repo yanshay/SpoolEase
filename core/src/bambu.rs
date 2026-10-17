@@ -37,7 +37,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use bambu_print::PrintProject;
+use bambu_print::{PrintProject, RunningPrintPickup};
 use core::cell::RefCell;
 use embassy_net::Ipv4Address;
 use embassy_time::{Instant, Timer};
@@ -218,6 +218,7 @@ pub struct BambuPrinter {
     pub curr_print_project: Option<PrintProject>,
     pub loaded_print_project: Option<PrintProject>,
     print_status_reconciled: bool,
+    running_print_pickup: RunningPrintPickup,
     inner_extruder_state: Option<i32>,
     relevant_extruder_state_dirty: bool,
     tray_tar: [i32; 2],
@@ -479,6 +480,7 @@ impl BambuPrinter {
             curr_print_project: None,
             loaded_print_project: None,
             print_status_reconciled: false,
+            running_print_pickup: RunningPrintPickup::default(),
             inner_extruder_state: None, // h2d field for knowing which extruder is active
             tray_tar: [255, 255],       // canonical format: 0..27 (AMS/AMS-HT/A2L (or other newere firmwares) AMS Lite), 254 (external), 255 (none)
             tray_now: [255, 255],
@@ -576,6 +578,7 @@ impl BambuPrinter {
         if self.printer_connectivity_ok == Some(true) && !status {
             self.printer_was_disconnected = true;
             self.pending_k_restore_sequence = true;
+            self.running_print_pickup.on_disconnect();
         }
         self.printer_connectivity_ok = Some(status);
         self.notify_printer_connect_status(status);
