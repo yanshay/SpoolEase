@@ -1,6 +1,7 @@
 use alloc::{boxed::Box, format, rc::Rc, string::String, vec::Vec};
 use core::cell::RefCell;
 use framework::{debug, framework::Framework};
+use shared::gcode_analysis_task::GcodeAnalysisPool;
 
 use crate::app_config::{FakePrinterConfig, SnapmakerU1PrinterConfig};
 use crate::bambu::BambuPrinter;
@@ -13,10 +14,20 @@ use super::{
     fake_driver::FakePrinterDriver, sanitize_loaded_snapshot, snapmaker_driver::SnapmakerU1PrinterDriver,
 };
 
-#[derive(Default)]
 pub struct PrinterManager {
     printers: Vec<Box<dyn PrinterDriver>>,
     selected_index: Option<usize>,
+    gcode_analysis_pool: Rc<GcodeAnalysisPool<{ crate::settings::MAX_NUM_PRINTERS }>>,
+}
+
+impl Default for PrinterManager {
+    fn default() -> Self {
+        Self {
+            printers: Vec::new(),
+            selected_index: None,
+            gcode_analysis_pool: GcodeAnalysisPool::new(crate::settings::MAX_NUM_PRINTERS),
+        }
+    }
 }
 
 impl PrinterManager {
@@ -25,7 +36,7 @@ impl PrinterManager {
     }
 
     pub fn add_bambu_printer(&mut self, printer: Rc<RefCell<BambuPrinter>>) {
-        self.add_driver(Box::new(BambuPrinterDriver::new(printer)));
+        self.add_driver(Box::new(BambuPrinterDriver::new(printer, self.gcode_analysis_pool.clone())));
     }
 
     pub fn add_fake_printer(&mut self, name: Option<String>, config: &FakePrinterConfig) {

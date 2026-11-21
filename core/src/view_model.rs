@@ -48,7 +48,7 @@ use crate::printer::{
     MaterialSlotPresenceChangeKind, PrintControlCommand, PrinterChange, PrinterCommand, PrinterEvent, PrinterEventKind, PrinterId,
     PrinterRuntimePersistenceRequestChannel, PrinterRuntimePersistenceRequestKind, SlotAssignMode, SlotId, manager::PrinterManager,
 };
-use crate::settings::{DISPLAY_HEIGHT_PX, DISPLAY_WIDTH_PX, OTA_TOML_FILENAME};
+use crate::settings::{DISPLAY_HEIGHT_PX, DISPLAY_WIDTH_PX, MAX_NUM_PRINTERS, OTA_TOML_FILENAME};
 use crate::spool_record::{FullSpoolRecord, OriginData, SpoolRecord, SpoolRecordExt};
 use crate::spool_scale::{self, ScaleSource, ScaleStatus, ScaleWeight, SpoolScaleObserver};
 use crate::ssdp::{SSDPPubSubChannel, ssdp_task};
@@ -725,7 +725,7 @@ impl ViewModel {
         for printer_config in configured_printers.iter() {
             let manager_index = self.printer_manager.borrow().len();
             let printer_number = manager_index + 1;
-            if printer_number > 5 {
+            if printer_number > MAX_NUM_PRINTERS {
                 term_info!("Printers limit reached - max five printers supported");
                 break;
             }

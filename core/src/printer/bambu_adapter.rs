@@ -6,12 +6,11 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::RefCell;
-use framework::{error, info, utils::SpawnerHeapExt};
+use framework::{error, info};
 use hashbrown::HashMap;
 use serde_json::Value;
 use shared::gcode_analysis_task::{
-    Fetch3mf, FilamentUsage, GcodeAnalysisNotification, GcodeAnalysisNotificationChannel, GcodeAnalysisRequest, GcodeAnalyzerObserver,
-    fetch_gcode_analysis_once_task,
+    Fetch3mf, FilamentUsage, GcodeAnalysisPool, GcodeAnalysisRequest, GcodeAnalyzerObserver,
 };
 
 use crate::app_config::BambuPrinterConfig;
@@ -53,25 +52,26 @@ pub struct BambuPrinterDriver {
     bridge_observer: Option<Rc<RefCell<dyn BambuPrinterObserver>>>,
     // Dirty flags saved while private state is being written; restored if the write fails.
     pending_dirty_state: Option<BambuPersistentDirtyState>,
+    gcode_analysis_pool: Rc<GcodeAnalysisPool<{ crate::settings::MAX_NUM_PRINTERS }>>,
 }
 
 // Translates BambuPrinter callbacks into generic printer events and runtime tasks.
 struct BambuPrinterEventBridge {
     printer_id: PrinterId,
+    printer_number: usize,
     printer: Rc<RefCell<BambuPrinter>>,
     framework: Rc<RefCell<framework::framework::Framework>>,
     // Same partial generic slot-state handle, updated by Bambu callbacks for app-tracked fields.
     snapshot_state: PrinterSnapshotState,
     observers: PrinterObserverList,
-    // Sends cancel notifications to running G-code analysis jobs.
-    gcode_analysis_notification_channel: Rc<GcodeAnalysisNotificationChannel>,
+    gcode_analysis_pool: Rc<GcodeAnalysisPool<{ crate::settings::MAX_NUM_PRINTERS }>>,
     // Weak self-reference used by analysis jobs to report results without keeping this bridge alive.
     gcode_analysis_observer: Option<Weak<RefCell<dyn GcodeAnalyzerObserver>>>,
     next_gcode_job_number: i32,
 }
 
 impl BambuPrinterDriver {
-    pub fn new(printer: Rc<RefCell<BambuPrinter>>) -> Self {
+    pub fn new(printer: Rc<RefCell<BambuPrinter>>, gcode_analysis_pool: Rc<GcodeAnalysisPool<{ crate::settings::MAX_NUM_PRINTERS }>>) -> Self {
         let mut printer_borrow = printer.borrow_mut();
         let id = BambuPrinterConfig::printer_id_for_serial(&printer_borrow.printer_serial);
         let snapshot_state = Rc::new(PrinterSnapshotStateInner::new(Self::raw_snapshot_from_printer(&printer_borrow)));
@@ -84,6 +84,7 @@ impl BambuPrinterDriver {
             observers: Rc::new(RefCell::new(Vec::new())),
             bridge_observer: None,
             pending_dirty_state: None,
+            gcode_analysis_pool,
         }
     }
 
@@ -812,12 +813,7 @@ impl BambuPrinterObserver for BambuPrinterEventBridge {
             bambu_printer.printer_number, job_number, print_project.subtask_name, print_project.gcode_filename_in_3mf
         );
 
-        match self.framework.borrow().spawner.spawn_heap(fetch_gcode_analysis_once_task(
-            self.framework.clone(),
-            self.gcode_analysis_notification_channel.clone(),
-            observer,
-            request,
-        )) {
+        match self.gcode_analysis_pool.submit(self.framework.clone(), request, observer) {
             Ok(()) => job_number,
             Err(err) => {
                 shared::last_print_topic_error!("[{}] Failed to launch gcode analysis task: {err:?}", bambu_printer.printer_number);
@@ -827,9 +823,7 @@ impl BambuPrinterObserver for BambuPrinterEventBridge {
     }
 
     fn on_cancel_gcode_analysis(&mut self, job_number: i32) {
-        self.gcode_analysis_notification_channel
-            .immediate_publisher()
-            .publish_immediate(GcodeAnalysisNotification::Cancel { job_number });
+        self.gcode_analysis_pool.cancel(job_number, Some(self.printer_number));
     }
 
     fn on_tag_scanned(&self, tray_id: i32, tag_id: &str, only_spool_id: bool) {
@@ -1003,11 +997,12 @@ impl PrinterDriver for BambuPrinterDriver {
 
         let bridge_observer = Rc::new(RefCell::new(BambuPrinterEventBridge {
             printer_id: self.id.clone(),
+            printer_number: self.printer.borrow().printer_number,
             printer: self.printer.clone(),
             framework,
             snapshot_state: self.snapshot_state.clone(),
             observers: self.observers.clone(),
-            gcode_analysis_notification_channel: Rc::new(GcodeAnalysisNotificationChannel::new()),
+            gcode_analysis_pool: self.gcode_analysis_pool.clone(),
             gcode_analysis_observer: None,
             next_gcode_job_number: 0,
         }));

@@ -1,4 +1,8 @@
-use core::{cell::RefCell, error::Error, net::SocketAddr};
+use core::{
+    cell::{Cell, RefCell},
+    error::Error,
+    net::SocketAddr,
+};
 
 use alloc::{
     boxed::Box,
@@ -19,7 +23,7 @@ use embassy_sync::{
 use embassy_time::{Duration, Instant, with_deadline};
 use embedded_io_async::Read;
 use esp_mbedtls::{Certificate, ClientSessionConfig, X509};
-use framework::{debug, error, info, prelude::Framework};
+use framework::{debug, error, info, prelude::Framework, utils::SpawnerHeapExt};
 use serde::{Deserialize, Serialize};
 use url::{Position, Url};
 
@@ -132,8 +136,6 @@ impl FilamentUsage {
     }
 }
 
-pub type GcodeAnalysisRequestChannel = Channel<NoopRawMutex, GcodeAnalysisRequest, 5>;
-
 pub type GcodeAnalysisNotificationChannel =
     PubSubChannel<NoopRawMutex, GcodeAnalysisNotification, 5, 5, 1>;
 
@@ -181,6 +183,125 @@ pub trait GcodeAnalyzerObserver {
     fn on_completed(&mut self, job_number: i32, printer_index: usize);
 }
 
+struct PooledRequest {
+    request: GcodeAnalysisRequest,
+    observer: alloc::rc::Weak<RefCell<dyn GcodeAnalyzerObserver>>,
+    notifications: Rc<GcodeAnalysisNotificationChannel>,
+    canceled: Rc<Cell<bool>>,
+}
+
+struct PendingAnalysis {
+    job_number: i32,
+    printer_index: usize,
+    notifications: Rc<GcodeAnalysisNotificationChannel>,
+    canceled: Rc<Cell<bool>>,
+}
+
+/// On-demand workers shared by analysis clients. Workers remain available after a job.
+pub struct GcodeAnalysisPool<const QUEUE_SIZE: usize> {
+    requests: Channel<NoopRawMutex, PooledRequest, QUEUE_SIZE>,
+    max_workers: usize,
+    workers: Cell<usize>,
+    pending: RefCell<Vec<PendingAnalysis>>,
+}
+
+impl<const QUEUE_SIZE: usize> GcodeAnalysisPool<QUEUE_SIZE> {
+    pub fn new(max_workers: usize) -> Rc<Self> {
+        Rc::new(Self {
+            requests: Channel::new(),
+            max_workers,
+            workers: Cell::new(0),
+            pending: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub fn submit(
+        self: &Rc<Self>,
+        framework: Rc<RefCell<Framework>>,
+        request: GcodeAnalysisRequest,
+        observer: alloc::rc::Weak<RefCell<dyn GcodeAnalyzerObserver>>,
+    ) -> Result<(), &'static str> {
+        let notifications = Rc::new(GcodeAnalysisNotificationChannel::new());
+        let canceled = Rc::new(Cell::new(false));
+        let pending = PendingAnalysis {
+            job_number: request.job_number,
+            printer_index: request.printer_index,
+            notifications: notifications.clone(),
+            canceled: canceled.clone(),
+        };
+        let work = PooledRequest {
+            request,
+            observer,
+            notifications,
+            canceled,
+        };
+        let should_spawn = self.pending.borrow().len() >= self.workers.get()
+            && self.workers.get() < self.max_workers;
+        if should_spawn {
+            let result = framework.borrow().spawner.spawn_heap(Self::worker(
+                self.clone(),
+                framework.clone(),
+                Some(work),
+            ));
+            if result.is_err() {
+                return Err("failed to spawn analysis worker");
+            }
+            self.workers.set(self.workers.get() + 1);
+        } else {
+            self.requests.try_send(work).map_err(|_| "analysis queue is full")?;
+        }
+        self.pending.borrow_mut().push(pending);
+        Ok(())
+    }
+
+    /// Cancel by job number, optionally restricting the cancellation to one printer.
+    pub fn cancel(&self, job_number: i32, printer_index: Option<usize>) {
+        for pending in self.pending.borrow().iter() {
+            if pending.job_number == job_number
+                && printer_index.is_none_or(|index| index == pending.printer_index)
+            {
+                pending.canceled.set(true);
+                pending
+                    .notifications
+                    .immediate_publisher()
+                    .publish_immediate(GcodeAnalysisNotification::Cancel { job_number });
+            }
+        }
+    }
+
+    async fn worker(
+        self_: Rc<Self>,
+        framework: Rc<RefCell<Framework>>,
+        mut initial: Option<PooledRequest>,
+    ) {
+        loop {
+            let work = match initial.take() {
+                Some(work) => work,
+                None => self_.requests.receive().await,
+            };
+            let job_number = work.request.job_number;
+            let printer_index = work.request.printer_index;
+            if work.canceled.get() {
+                if let Some(observer) = work.observer.upgrade() {
+                    observer.borrow_mut().on_canceled(job_number, printer_index);
+                }
+            } else {
+                run_gcode_analysis_request(
+                    framework.clone(),
+                    work.request,
+                    work.notifications,
+                    work.observer,
+                )
+                .await;
+            }
+            self_
+                .pending
+                .borrow_mut()
+                .retain(|item| !Rc::ptr_eq(&item.canceled, &work.canceled));
+        }
+    }
+}
+
 enum FetchSubtaskResult {
     Failed,
     Canceled,
@@ -192,22 +313,6 @@ enum PrinterFtpAttemptResult {
     FileUnavailable,
     Canceled,
     Ok,
-}
-
-pub async fn fetch_gcode_analysis_once_task(
-    framework: Rc<RefCell<Framework>>,
-    notifications_channel: Rc<GcodeAnalysisNotificationChannel>,
-    observer: alloc::rc::Weak<RefCell<dyn GcodeAnalyzerObserver>>,
-    gcode_analysis_request: GcodeAnalysisRequest,
-) {
-    info!("Started one-shot fetch_gcode_analysis task");
-    run_gcode_analysis_request(
-        framework,
-        gcode_analysis_request,
-        notifications_channel,
-        observer,
-    )
-    .await;
 }
 
 async fn run_gcode_analysis_request(
@@ -267,33 +372,6 @@ async fn run_gcode_analysis_request(
             .unwrap()
             .borrow_mut()
             .on_completed(job_number, printer_index),
-    }
-}
-
-pub async fn fetch_gcode_analysis_task(
-    framework: Rc<RefCell<Framework>>,
-    requests_channel: Rc<GcodeAnalysisRequestChannel>,
-    notifications_channel: Rc<GcodeAnalysisNotificationChannel>,
-    observer: alloc::rc::Weak<RefCell<dyn GcodeAnalyzerObserver>>,
-    mut launch_gcode_analysis_request: Option<GcodeAnalysisRequest>,
-) {
-    info!("Started fetch_gcode_analysis task");
-    let receiver = requests_channel.receiver();
-    loop {
-        info!("Gcode Analysis Task: Waiting for analysis request");
-        let gcode_analysis_request = if launch_gcode_analysis_request.is_some() {
-            // if launched with an analysis request start with it (consume it so next time will receive)
-            launch_gcode_analysis_request.take().unwrap()
-        } else {
-            receiver.receive().await
-        };
-        run_gcode_analysis_request(
-            framework.clone(),
-            gcode_analysis_request,
-            notifications_channel.clone(),
-            observer.clone(),
-        )
-        .await;
     }
 }
 

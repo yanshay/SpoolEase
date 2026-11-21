@@ -97,7 +97,12 @@ use settings::{
     WEB_SERVER_TLS_PRIVATE_KEY,
 };
 use web_app::{ConsoleAppState, NestedAppBuilder};
-const STA_STACK_RESOURCES: usize = WEB_SERVER_NUM_LISTENERS + API_SERVER_NUM_LISTENERS + 1 + MAX_NUM_PRINTERS + FRAMEWORK_STA_STACK_RESOURCES; // web-config listeners + api server listeners + USDP + mqtt*num-of-printers + from framework: potentially https captive + ota + captive dns + ? initial firmware check if doen't complete
+const STA_STACK_RESOURCES: usize = 2 // Shared SSDP listeners
+    + WEB_SERVER_NUM_LISTENERS // Web-config connections
+    + API_SERVER_NUM_LISTENERS // API connections, including the slicer WebSocket
+    + 1 // SpoolScale WebSocket
+    + MAX_NUM_PRINTERS * 3 // Per printer: MQTT plus two FTP sockets; HTTPS and Snapmaker use fewer
+    + FRAMEWORK_STA_STACK_RESOURCES; // Framework services, including DNS, DHCP and mDNS
 const AP_STACK_RESOURCES: usize = WEB_SERVER_NUM_LISTENERS + FRAMEWORK_AP_STACK_RESOURCES;
 
 esp_bootloader_esp_idf::esp_app_desc!();
