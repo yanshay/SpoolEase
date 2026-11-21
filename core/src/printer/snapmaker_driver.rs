@@ -80,6 +80,8 @@ impl SnapmakerU1PrinterDriver {
                 saved_dirty: Cell::new(false),
                 pending_dirty: Cell::new(false),
                 restore_finished: Default::default(),
+                pressure_advance: RefCell::new([None; 4]),
+                resets: RefCell::new([None; 4]),
             }),
             config: config.clone(),
             printer_number,
@@ -187,6 +189,7 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
         PrinterCapabilities {
             material_slot_assign: true,
             material_slot_set_spool_id: true,
+            material_slot_clear: true,
             material_slot_unassign_spool: true,
             print_status_read: true,
             print_control: true,
@@ -197,7 +200,7 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
         self.runtime.state.clone()
     }
     fn snapshot(&self) -> PrinterSnapshot {
-        self.runtime.state.clone_snapshot()
+        self.runtime.snapshot()
     }
     fn dispatch(&mut self, command: PrinterCommand) -> PrinterResult<()> {
         match command {
@@ -219,6 +222,9 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
             }
             PrinterCommand::AssignMaterialToSlot { slot_id, spool, mode, .. } => {
                 let index = Self::slot_index(&slot_id)?;
+                if self.runtime.resets.borrow()[index].is_some() {
+                    return Err(PrinterError::InvalidCommand("Slot reset is in progress".into()));
+                }
                 if !self.runtime.state.with_snapshot(|snapshot| snapshot.connected) {
                     return Err(PrinterError::PrinterUnavailable("Snapmaker U1 disconnected".into()));
                 }
@@ -258,8 +264,25 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                 );
                 Ok(())
             }
+            PrinterCommand::ClearSlot { slot_id } => {
+                let index = Self::slot_index(&slot_id)?;
+                if !self.runtime.state.with_snapshot(|snapshot| snapshot.connected) {
+                    return Err(PrinterError::PrinterUnavailable("Snapmaker U1 disconnected".into()));
+                }
+                if self.runtime.resets.borrow()[index].is_some() {
+                    return Err(PrinterError::InvalidCommand("Slot reset is already in progress".into()));
+                }
+                let request = json!({"jsonrpc":"2.0", "id":100 + index, "method":"printer.gcode.script", "params":{"script":format!("FILAMENT_DT_CLEAR CHANNEL={index}")}}).to_string();
+                self.commands.try_send(Box::new(request))
+                    .map_err(|err| PrinterError::DriverError(format!("Failed to queue U1 slot reset: {err:?}")))?;
+                self.runtime.resets.borrow_mut()[index] = Some(super::snapmaker_state::U1Reset::new());
+                Ok(())
+            }
             PrinterCommand::UnassignSpoolFromSlot { slot_id } => {
                 let index = Self::slot_index(&slot_id)?;
+                if self.runtime.resets.borrow()[index].is_some() {
+                    return Err(PrinterError::InvalidCommand("Slot reset is in progress".into()));
+                }
                 self.runtime.state.try_update(true, |snapshot| {
                     let slot = slot_in_snapshot_mut(snapshot, &slot_id).ok_or_else(|| PrinterError::SlotNotFound(slot_id.clone()))?;
                     slot.clear_spool_id();

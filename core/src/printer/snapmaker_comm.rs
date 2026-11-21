@@ -29,7 +29,7 @@ use super::{
 };
 use crate::app_config::SnapmakerU1PrinterConfig;
 
-const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.subscribe","params":{"objects":{"filament_feed left":null,"filament_feed right":null,"filament_motion_sensor e0_filament":["filament_detected"],"filament_motion_sensor e1_filament":["filament_detected"],"filament_motion_sensor e2_filament":["filament_detected"],"filament_motion_sensor e3_filament":["filament_detected"],"print_task_config":["filament_type","filament_sub_type","filament_vendor","filament_color_rgba","filament_color_multi"],"extruder":["state"],"extruder1":["state"],"extruder2":["state"],"extruder3":["state"],"print_stats":["state","filename","info"],"virtual_sdcard":["file_position"],"machine_state_manager":["action_code"]}}}"#;
+const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.subscribe","params":{"objects":{"filament_feed left":null,"filament_feed right":null,"filament_motion_sensor e0_filament":["filament_detected"],"filament_motion_sensor e1_filament":["filament_detected"],"filament_motion_sensor e2_filament":["filament_detected"],"filament_motion_sensor e3_filament":["filament_detected"],"print_task_config":["filament_type","filament_sub_type","filament_vendor","filament_color_rgba","filament_color_multi"],"extruder":["state","pressure_advance"],"extruder1":["state","pressure_advance"],"extruder2":["state","pressure_advance"],"extruder3":["state","pressure_advance"],"print_stats":["state","filename","info"],"virtual_sdcard":["file_position"],"machine_state_manager":["action_code"]}}}"#;
 const IDENTITY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"machine.system_info"}"#;
 const MAX_FRAME: usize = 32768;
 
@@ -444,6 +444,20 @@ async fn process_message<S: Write>(
     } else if message.get("id").and_then(Value::as_u64) == Some(5) && *verified {
         if let Some(err) = message.get("error") {
             warn!("[{}] Snapmaker U1 {:?}: print command failed: {:?}", number, name, err);
+        }
+    } else if *verified && message.get("id").and_then(Value::as_u64).is_some_and(|id| (100..=103).contains(&id) || (110..=113).contains(&id) || (120..=123).contains(&id)) {
+        let id = message.get("id").and_then(Value::as_u64).unwrap();
+        let (phase, index) = if id < 110 { (0, id - 100) } else if id < 120 { (1, id - 110) } else { (2, id - 120) };
+        let result = if message.get("error").is_some() {
+            warn!("[{}] Snapmaker U1 slot {} reset request failed: {:?}", number, index + 1, message.get("error"));
+            None
+        } else if phase == 1 {
+            message.pointer("/result/status").cloned()
+        } else {
+            message.get("result").cloned()
+        };
+        if channel.try_send(U1Message::ResetReply { index: index as usize, phase, result }).is_err() {
+            retry!("status processing queue full");
         }
     } else if *verified {
         match message.get("method").and_then(Value::as_str) {
