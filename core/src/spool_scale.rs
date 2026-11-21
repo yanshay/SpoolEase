@@ -1026,7 +1026,7 @@ pub async fn spool_scale_task(
                         if let Some(spoolscale_name) = &configured_name
                             && ssdp_info.usn != *spoolscale_name
                         {
-                            debug!("Found a SpoolScale, but with name {} and not {spoolscale_name}", ssdp_info.usn);
+                            // debug!("Found a SpoolScale, but with name {} and not {spoolscale_name}", ssdp_info.usn);
                             continue;
                         }
                         if let Ok(found_ip) = embassy_net::Ipv4Address::from_str(&ssdp_info.location) {
