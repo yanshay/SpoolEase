@@ -129,6 +129,7 @@ impl BambuPrinterDriver {
                 .unwrap_or_default(),
             slot_groups,
             slot_group_display_groups,
+            printer_activity: None,
             print: Self::print_from_printer(printer),
         }
     }

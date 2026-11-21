@@ -64,7 +64,12 @@ impl U1Runtime {
     fn set_connected(&self, connected: bool) {
         let changed = self.state.with_snapshot(|snapshot| snapshot.connected != connected);
         if changed {
-            self.state.update(false, |snapshot| snapshot.connected = connected);
+            self.state.update(false, |snapshot| {
+                snapshot.connected = connected;
+                if !connected {
+                    snapshot.printer_activity = None;
+                }
+            });
             self.notify(PrinterEventKind::ConnectivityChanged { connected });
         }
     }
@@ -265,6 +270,11 @@ impl U1Runtime {
                 };
             }
         }
+        snapshot.printer_activity = data
+            .get("machine_state_manager")
+            .and_then(|v| v.get("action_code"))
+            .and_then(Value::as_i64)
+            .and_then(|code| i32::try_from(code).ok());
         snapshot.print.state = match data.get("print_stats").and_then(|v| v.get("state")).and_then(Value::as_str) {
             Some("standby") => PrintState::Idle,
             Some("printing") => PrintState::Printing,

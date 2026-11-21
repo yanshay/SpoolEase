@@ -87,6 +87,7 @@ impl FakePrinterRuntime {
                 slots,
             }],
             slot_group_display_groups: Vec::new(),
+            printer_activity: None,
             print: PrintSnapshot {
                 state: PrintState::Idle,
                 ..PrintSnapshot::default()

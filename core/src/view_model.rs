@@ -159,6 +159,7 @@ pub struct SlotSetDisplayGroup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrinterInfo {
     printer_id: String,
+    printer_kind: printer_domain::PrinterDriverKind,
     printer_name: String,
     printer_serial: String,
     connected: bool,
@@ -169,7 +170,8 @@ pub struct PrinterInfo {
     print_name: Option<String>,
     layer: Option<i32>,
     num_layers: Option<i32>,
-    stage: Option<i32>, // using code to avoid large texts in binary, if need to use in UI then need to swicth to text
+    print_stage: Option<i32>,
+    printer_activity: Option<i32>,
     print_error: Option<i32>,
     hms_errors: Vec<(i32, i32)>,
     num_extruders: u32,
@@ -3882,6 +3884,7 @@ impl ViewModel {
 
             let printer_info = PrinterInfo {
                 printer_id: snapshot.id.0.clone(),
+                printer_kind: snapshot.kind.clone(),
                 printer_name: snapshot.name.clone(),
                 printer_serial: native_id,
                 connected: snapshot.connected,
@@ -3892,7 +3895,8 @@ impl ViewModel {
                 print_name: snapshot.print.job_name,
                 layer: snapshot.print.current_layer.map(|v| v.min(i32::MAX as u32) as i32),
                 num_layers: snapshot.print.total_layers.map(|v| v.min(i32::MAX as u32) as i32),
-                stage: snapshot.print.stage_code,
+                print_stage: snapshot.print.stage_code,
+                printer_activity: snapshot.printer_activity,
                 print_error: snapshot.print_error_code,
                 hms_errors: snapshot.system_error_codes,
                 num_extruders: snapshot.num_extruders,

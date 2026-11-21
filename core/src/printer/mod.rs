@@ -100,6 +100,8 @@ pub struct PrinterSnapshot {
     pub slot_groups: Vec<SlotGroupSnapshot>,
     #[serde(default)]
     pub slot_group_display_groups: Vec<SlotGroupDisplayGroup>,
+    #[serde(skip)]
+    pub printer_activity: Option<i32>,
     pub print: PrintSnapshot,
 }
 
