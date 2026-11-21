@@ -445,19 +445,10 @@ async fn process_message<S: Write>(
         if let Some(err) = message.get("error") {
             warn!("[{}] Snapmaker U1 {:?}: print command failed: {:?}", number, name, err);
         }
-    } else if *verified && message.get("id").and_then(Value::as_u64).is_some_and(|id| (100..=103).contains(&id) || (110..=113).contains(&id) || (120..=123).contains(&id)) {
-        let id = message.get("id").and_then(Value::as_u64).unwrap();
-        let (phase, index) = if id < 110 { (0, id - 100) } else if id < 120 { (1, id - 110) } else { (2, id - 120) };
-        let result = if message.get("error").is_some() {
-            warn!("[{}] Snapmaker U1 slot {} reset request failed: {:?}", number, index + 1, message.get("error"));
-            None
-        } else if phase == 1 {
-            message.pointer("/result/status").cloned()
-        } else {
-            message.get("result").cloned()
-        };
-        if channel.try_send(U1Message::ResetReply { index: index as usize, phase, result }).is_err() {
-            retry!("status processing queue full");
+    } else if *verified && message.get("id").and_then(Value::as_u64).is_some_and(|id| (100..=103).contains(&id)) {
+        if let Some(err) = message.get("error") {
+            let index = message.get("id").and_then(Value::as_u64).unwrap() - 100;
+            warn!("[{}] Snapmaker U1 slot {} reset request failed: {:?}", number, index + 1, err);
         }
     } else if *verified {
         match message.get("method").and_then(Value::as_str) {

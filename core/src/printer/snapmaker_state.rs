@@ -11,10 +11,8 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::{Cell, RefCell};
-use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
-use embassy_time::{Duration, Instant, Timer};
-use framework::{info, warn};
+use framework::info;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -23,20 +21,6 @@ pub(super) enum U1Message {
     Initial(Value),
     Update(Value),
     Metadata(Value),
-    ResetReply { index: usize, phase: u8, result: Option<Value> },
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct U1Reset {
-    phase: u8,
-    deadline: Instant,
-    next_query: Instant,
-}
-
-impl U1Reset {
-    pub(super) fn new() -> Self {
-        Self { phase: 0, deadline: Instant::now() + Duration::from_secs(15), next_query: Instant::now() }
-    }
 }
 
 pub(super) struct U1Runtime {
@@ -49,7 +33,6 @@ pub(super) struct U1Runtime {
     pub pending_dirty: Cell<bool>,
     pub restore_finished: Signal<NoopRawMutex, ()>,
     pub pressure_advance: RefCell<[Option<f64>; 4]>,
-    pub resets: RefCell<[Option<U1Reset>; 4]>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -101,12 +84,6 @@ impl U1Runtime {
             });
             if !connected {
                 *self.pressure_advance.borrow_mut() = [None; 4];
-                let resets = core::mem::replace(&mut *self.resets.borrow_mut(), [None; 4]);
-                for (index, reset) in resets.iter().enumerate() {
-                    if reset.is_some() {
-                        warn!("[{}] Snapmaker U1 slot {} reset interrupted by disconnect", self.number, index + 1);
-                    }
-                }
                 self.notify(PrinterEventKind::SnapshotChanged { change: PrinterChange::Slots, snapshot: Box::new(self.snapshot()) });
             }
             self.notify(PrinterEventKind::ConnectivityChanged { connected });
@@ -381,68 +358,6 @@ impl U1Runtime {
     }
 }
 
-fn clear_confirmed(status: &Value, index: usize) -> bool {
-    let config = status.get("print_task_config");
-    let field = |name: &str| config.and_then(|value| value.get(name)).and_then(|value| value.get(index));
-    ["filament_vendor", "filament_type", "filament_sub_type"].iter().all(|name| field(name).and_then(Value::as_str) == Some("NONE"))
-        && field("filament_color_rgba").and_then(Value::as_str).is_some_and(|color| color.eq_ignore_ascii_case("FFFFFFFF"))
-        && field("filament_official").and_then(Value::as_bool) == Some(false)
-        && field("filament_sku").and_then(Value::as_u64) == Some(0)
-}
-
-fn poll_resets(runtime: &U1Runtime, commands: &U1CommandChannel) {
-    let mut resets = runtime.resets.borrow_mut();
-    for (index, reset) in resets.iter_mut().enumerate() {
-        let Some(pending) = reset.as_mut() else { continue };
-        if Instant::now() >= pending.deadline {
-            warn!("[{}] Snapmaker U1 slot {} reset timed out", runtime.number, index + 1);
-            *reset = None;
-        } else if pending.phase == 1 && Instant::now() >= pending.next_query {
-            let request = json!({"jsonrpc":"2.0", "id":110 + index, "method":"printer.objects.query", "params":{"objects":{"print_task_config":["filament_vendor","filament_type","filament_sub_type","filament_color_rgba","filament_official","filament_sku"]}}}).to_string();
-            if commands.try_send(Box::new(request)).is_ok() {
-                pending.next_query = Instant::now() + Duration::from_millis(500);
-            }
-        }
-    }
-}
-
-fn handle_reset_reply(runtime: &U1Runtime, commands: &U1CommandChannel, index: usize, phase: u8, result: Option<Value>) {
-    let mut resets = runtime.resets.borrow_mut();
-    let Some(reset) = resets.get_mut(index) else { return };
-    let Some(pending) = reset.as_mut() else { return };
-    if phase != pending.phase { return; }
-    let Some(result) = result else {
-        warn!("[{}] Snapmaker U1 slot {} reset failed at phase {}", runtime.number, index + 1, phase);
-        *reset = None;
-        return;
-    };
-    match phase {
-        0 => pending.phase = 1,
-        1 if clear_confirmed(&result, index) => {
-            let request = json!({"jsonrpc":"2.0", "id":120 + index, "method":"printer.gcode.script", "params":{"script":format!("FLOW_RESET_K EXTRUDER={index}")}}).to_string();
-            if commands.try_send(Box::new(request)).is_ok() {
-                runtime.state.update(true, |snapshot| {
-                    if let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(index)) {
-                        slot.clear_spool_id();
-                        slot.consumed_since_load_g = 0.0;
-                        slot.consumed_since_load_saved_g = 0.0;
-                        slot.consumed_since_weight_g = 0.0;
-                    }
-                });
-                pending.phase = 2;
-                runtime.notify(PrinterEventKind::SnapshotChanged { change: PrinterChange::Slots, snapshot: Box::new(runtime.snapshot()) });
-            }
-        }
-        2 => {
-            *reset = None;
-            drop(resets);
-            info!("[{}] Snapmaker U1 slot {} reset completed", runtime.number, index + 1);
-            runtime.notify(PrinterEventKind::SnapshotChanged { change: PrinterChange::Slots, snapshot: Box::new(runtime.snapshot()) });
-        }
-        _ => {}
-    }
-}
-
 fn loading_in_progress(action: Option<&str>) -> bool {
     matches!(
         action,
@@ -512,11 +427,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
     let mut previous_operations = [None, None, None, None];
     let mut requested_metadata = None;
     loop {
-        let message = match select(channel.receive(), Timer::after_millis(250)).await {
-            Either::First(message) => message,
-            Either::Second(_) => { poll_resets(&runtime, &commands); continue; }
-        };
-        match message {
+        match channel.receive().await {
             U1Message::Reset => {
                 runtime.set_connected(false);
                 current = Value::Object(Map::new());
@@ -549,8 +460,6 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations);
                 }
             }
-            U1Message::ResetReply { index, phase, result } => handle_reset_reply(&runtime, &commands, index, phase, result),
         }
-        poll_resets(&runtime, &commands);
     }
 }
