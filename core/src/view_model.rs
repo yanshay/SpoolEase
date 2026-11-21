@@ -202,6 +202,15 @@ pub struct ViewModel {
     pub app_ota_request_channel: Rc<AppOtaRequestChannel>,
     pub scale_version: Option<String>,
     control_panel_pills: RefCell<HashMap<ControlPanelPillId, crate::app::ScrollPill>>,
+    u1_rfid_loads: RefCell<HashMap<(PrinterId, SlotId), PendingU1Rfid>>,
+}
+
+struct PendingU1Rfid {
+    generation: u64,
+    tag_id: Option<String>,
+    pending: bool,
+    staging_decided: bool,
+    handled: bool,
 }
 
 pub trait StoreBackupPlaintextSink {
@@ -540,6 +549,7 @@ impl ViewModel {
             app_ota_request_channel: Rc::new(AppOtaRequestChannel::new()),
             scale_version: None,
             control_panel_pills: RefCell::new(HashMap::new()),
+            u1_rfid_loads: RefCell::new(HashMap::new()),
         };
         let view_model_rc = Rc::new(RefCell::new(view_model));
 
@@ -3364,6 +3374,7 @@ impl ViewModel {
         slot_id: SlotId,
         spool_id: String,
         only_spool_id: bool,
+        u1_generation: Option<u64>,
     ) {
         let (manager_index, snapshot) = match view_model.borrow().printer_snapshot_by_id(&printer_id) {
             Some(snapshot) => snapshot,
@@ -3423,6 +3434,15 @@ impl ViewModel {
                             0,
                         );
                     }
+                }
+            }
+
+            if let Some(generation) = u1_generation {
+                let still_current = view_model.borrow().u1_rfid_loads.borrow()
+                    .get(&(printer_id.clone(), slot_id.clone()))
+                    .is_some_and(|load| load.generation == generation);
+                if !still_current {
+                    return;
                 }
             }
 
@@ -3596,6 +3616,7 @@ impl ViewModel {
         view_model: Rc<RefCell<ViewModel>>,
         printer_id: PrinterId,
         changes: Vec<MaterialSlotPresenceChange>,
+        u1_staging_selected: Option<bool>,
     ) {
         let inserted_changes: Vec<MaterialSlotPresenceChange> = changes
             .iter()
@@ -3604,12 +3625,23 @@ impl ViewModel {
             .collect();
         if inserted_changes.len() == 1 {
             let inserted_change = &inserted_changes[0];
+            if let Some(rfid) = &inserted_change.u1_rfid {
+                let current = view_model.borrow().u1_rfid_loads.borrow()
+                    .get(&(printer_id.clone(), inserted_change.slot_id.clone()))
+                    .is_some_and(|load| load.generation == rfid.generation);
+                if !current {
+                    return;
+                }
+            }
             info!("Single slot {} is loading now", inserted_change.slot_id.as_str());
-            let staging_has_loaded_spool = {
+            let staging_has_loaded_spool = u1_staging_selected.unwrap_or_else(|| {
                 let view_model_borrow = view_model.borrow();
                 ![StagingOrigin::Unloaded, StagingOrigin::Empty].contains(view_model_borrow.filament_staging.borrow().origin())
-            };
+            });
             if staging_has_loaded_spool {
+                if let Some(load) = view_model.borrow().u1_rfid_loads.borrow_mut().get_mut(&(printer_id.clone(), inserted_change.slot_id.clone())) {
+                    load.handled = true;
+                }
                 view_model
                     .borrow()
                     .ui_weak
@@ -3624,8 +3656,17 @@ impl ViewModel {
                     inserted_change.slot_id.clone(),
                     spool_id.clone(),
                     false,
+                    None,
                 )
                 .await;
+            } else if let Some(rfid) = &inserted_change.u1_rfid {
+                let key = (printer_id.clone(), inserted_change.slot_id.clone());
+                if let Some(load) = view_model.borrow().u1_rfid_loads.borrow_mut().get_mut(&key) {
+                    if load.generation == rfid.generation {
+                        load.staging_decided = true;
+                    }
+                }
+                Self::configure_u1_rfid_async(view_model.clone(), printer_id.clone(), inserted_change.slot_id.clone(), rfid.generation).await;
             }
         }
 
@@ -3651,6 +3692,28 @@ impl ViewModel {
                     .set_spool_record(spool_rec, StagingOrigin::Unloaded);
                 view_model.borrow().display_filament_staging(true);
                 Self::set_staging_rec_ext_async(view_model.clone()).await;
+            }
+        }
+    }
+
+    async fn configure_u1_rfid_async(view_model: Rc<RefCell<ViewModel>>, printer_id: PrinterId, slot_id: SlotId, generation: u64) {
+        let tag_id = {
+            let vm = view_model.borrow();
+            let mut loads = vm.u1_rfid_loads.borrow_mut();
+            let Some(load) = loads.get_mut(&(printer_id.clone(), slot_id.clone())) else { return };
+            if load.generation != generation || !load.staging_decided || load.handled || load.pending {
+                return;
+            }
+            load.handled = true;
+            load.tag_id.clone()
+        };
+        if let Some(tag_id) = tag_id {
+            let spool_id = view_model.borrow().store.get_spool_id_by_tag_id(&tag_id);
+            if let Some(spool_id) = spool_id {
+                info!("Snapmaker U1 slot {} RFID {} matched spool {}", slot_id.as_str(), tag_id, spool_id);
+                Self::configure_slot_with_spool_async(view_model, printer_id, slot_id, spool_id, false, Some(generation)).await;
+            } else {
+                info!("Snapmaker U1 slot {} RFID {} has no linked spool", slot_id.as_str(), tag_id);
             }
         }
     }
@@ -3929,6 +3992,22 @@ impl ViewModel {
                 only_spool_id,
             } => self.handle_slot_tag_scanned(&printer_id, &slot_id, &tag_id, only_spool_id),
             PrinterEventKind::MaterialSlotPresenceChanged { changes } => self.handle_material_slot_presence_changed(&printer_id, changes),
+            PrinterEventKind::U1RfidInvalidated { slot_id } => {
+                self.u1_rfid_loads.borrow_mut().remove(&(printer_id, slot_id));
+            }
+            PrinterEventKind::U1RfidReadFinished { slot_id, generation, tag_id } => {
+                let key = (printer_id.clone(), slot_id.clone());
+                let matched = if let Some(load) = self.u1_rfid_loads.borrow_mut().get_mut(&key) {
+                    if load.generation == generation {
+                        load.pending = false;
+                        load.tag_id = tag_id;
+                        true
+                    } else { false }
+                } else { false };
+                if matched {
+                    let _ = self.dispatch_async_task(AppAsyncTaskRequest::ConfigureU1Rfid { printer_id, slot_id, generation });
+                }
+            }
         }
     }
 
@@ -3949,6 +4028,9 @@ impl ViewModel {
     }
 
     fn handle_printer_connectivity_changed(&self, printer_id: &PrinterId, connected: bool) {
+        if !connected {
+            self.u1_rfid_loads.borrow_mut().retain(|(id, _), _| id != printer_id);
+        }
         let Some(manager_index) = self.printer_manager.borrow().index_by_id(printer_id) else {
             error!("Connectivity event for unknown printer {}", printer_id.as_str());
             return;
@@ -4009,9 +4091,24 @@ impl ViewModel {
     }
 
     fn handle_material_slot_presence_changed(&self, printer_id: &PrinterId, changes: Vec<MaterialSlotPresenceChange>) {
+        let u1_staging_selected = changes.iter().any(|change| change.u1_rfid.is_some()).then(|| {
+            ![StagingOrigin::Unloaded, StagingOrigin::Empty].contains(self.filament_staging.borrow().origin())
+        });
+        for change in &changes {
+            if let Some(rfid) = &change.u1_rfid {
+                self.u1_rfid_loads.borrow_mut().insert((printer_id.clone(), change.slot_id.clone()), PendingU1Rfid {
+                    generation: rfid.generation,
+                    tag_id: rfid.tag_id.clone(),
+                    pending: rfid.pending,
+                    staging_decided: false,
+                    handled: false,
+                });
+            }
+        }
         let _ = self.dispatch_async_task(AppAsyncTaskRequest::HandleMaterialSlotPresenceChanged {
             printer_id: printer_id.clone(),
             changes,
+            u1_staging_selected,
         });
     }
 
@@ -5232,7 +5329,9 @@ enum AppAsyncTaskRequest {
     HandleMaterialSlotPresenceChanged {
         printer_id: PrinterId,
         changes: Vec<MaterialSlotPresenceChange>,
+        u1_staging_selected: Option<bool>,
     },
+    ConfigureU1Rfid { printer_id: PrinterId, slot_id: SlotId, generation: u64 },
     ImportDefinitionTagToInventory {
         tag_definition_type: String,
         tag_definition_info: String,
@@ -5283,9 +5382,12 @@ pub async fn app_async_task(view_model: Rc<RefCell<ViewModel>>) {
                 slot_id,
                 spool_id,
                 only_spool_id,
-            } => ViewModel::configure_slot_with_spool_async(view_model.clone(), printer_id, slot_id, spool_id, only_spool_id).await,
-            AppAsyncTaskRequest::HandleMaterialSlotPresenceChanged { printer_id, changes } => {
-                ViewModel::handle_material_slot_presence_changed_async(view_model.clone(), printer_id, changes).await
+            } => ViewModel::configure_slot_with_spool_async(view_model.clone(), printer_id, slot_id, spool_id, only_spool_id, None).await,
+            AppAsyncTaskRequest::HandleMaterialSlotPresenceChanged { printer_id, changes, u1_staging_selected } => {
+                ViewModel::handle_material_slot_presence_changed_async(view_model.clone(), printer_id, changes, u1_staging_selected).await
+            }
+            AppAsyncTaskRequest::ConfigureU1Rfid { printer_id, slot_id, generation } => {
+                ViewModel::configure_u1_rfid_async(view_model.clone(), printer_id, slot_id, generation).await
             }
             AppAsyncTaskRequest::ImportDefinitionTagToInventory {
                 tag_definition_type,

@@ -1,7 +1,8 @@
 use super::snapmaker_driver::{U1Channel, U1CommandChannel};
+use super::snapmaker_rfid::RfidLoad;
 use super::{
     MaterialSlotPresenceChange, MaterialSlotPresenceChangeKind, PrintState, PrinterChange, PrinterEvent, PrinterEventKind, PrinterFilament,
-    PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotState,
+    PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotState, U1LoadRfid,
 };
 use alloc::{
     boxed::Box,
@@ -45,6 +46,15 @@ pub(super) struct U1SlotLoaded {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct U1SavedState {
     slots: [U1SlotLoaded; 4],
+}
+
+fn card_uid(info: Option<&Value>) -> Option<String> {
+    let uid = info?.get("CARD_UID")?.as_array()?;
+    if uid.is_empty() {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = uid.iter().map(|value| value.as_u64().and_then(|v| u8::try_from(v).ok())).collect();
+    bytes.map(hex::encode_upper)
 }
 
 impl U1Runtime {
@@ -97,9 +107,13 @@ impl U1Runtime {
         armed: &mut [bool; 4],
         previous_actions: &mut [Option<alloc::string::String>; 4],
         previous_operations: &mut [Option<alloc::string::String>; 4],
+        rfid: &mut [RfidLoad; 4],
+        rfid_info: &mut [Option<Value>; 4],
     ) {
         let mut snapshot = self.state.clone_snapshot();
         let mut changes = Vec::new();
+        let mut rfid_invalidations = Vec::new();
+        let mut rfid_events = Vec::new();
         let mut saved = self.saved.borrow_mut();
         let mut loaded_changed = false;
         let mut spool_changed = false;
@@ -115,6 +129,21 @@ impl U1Runtime {
                 let inlet = feeder.and_then(|v| v.get("filament_detected")).and_then(Value::as_bool);
                 let action = feeder.and_then(|v| v.get("channel_state")).and_then(Value::as_str);
                 let operation = feeder.and_then(|v| v.get("channel_action_state")).and_then(Value::as_str);
+                let detector = data.get("filament_detect");
+                let detector_state = detector.and_then(|v| v.get("state")).and_then(|v| v.get(index)).and_then(Value::as_u64);
+                let detector_info = detector.and_then(|v| v.get("info")).and_then(|v| v.get(index));
+                let read = &mut rfid[index];
+                let info_changed = detector_info.is_some() && detector_info != rfid_info[index].as_ref();
+                let (invalidated, finished) = read.update(initial, inlet, detector_state, info_changed, card_uid(detector_info));
+                rfid_info[index] = detector_info.cloned();
+                if invalidated {
+                    rfid_invalidations.push(PrinterEventKind::U1RfidInvalidated { slot_id: slot.id.clone() });
+                }
+                if finished {
+                    rfid_events.push(PrinterEventKind::U1RfidReadFinished {
+                        slot_id: slot.id.clone(), generation: read.generation, tag_id: read.tag_id.clone(),
+                    });
+                }
                 let sensor = data
                     .get(format!("filament_motion_sensor e{index}_filament"))
                     .and_then(|v| v.get("filament_detected"))
@@ -202,6 +231,7 @@ impl U1Runtime {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Removed,
                                 spool_id,
+                                u1_rfid: None,
                             });
                         } else if !was_loaded && is_loaded && armed[index] {
                             info!(
@@ -214,6 +244,10 @@ impl U1Runtime {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Inserted,
                                 spool_id: None,
+                                u1_rfid: if read.active {
+                                    read.reported_load = !read.complete;
+                                    Some(U1LoadRfid { generation: read.generation, tag_id: read.tag_id.clone(), pending: !read.complete })
+                                } else { None },
                             });
                             armed[index] = false;
                         }
@@ -352,8 +386,14 @@ impl U1Runtime {
                 snapshot: Box::new(self.snapshot()),
             });
         }
+        for event in rfid_invalidations {
+            self.notify(event);
+        }
         if !changes.is_empty() {
             self.notify(PrinterEventKind::MaterialSlotPresenceChanged { changes });
+        }
+        for event in rfid_events {
+            self.notify(event);
         }
     }
 }
@@ -425,6 +465,8 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
     let mut armed = [false; 4];
     let mut previous_actions = [None, None, None, None];
     let mut previous_operations = [None, None, None, None];
+    let mut rfid: [RfidLoad; 4] = core::array::from_fn(|_| RfidLoad::default());
+    let mut rfid_info: [Option<Value>; 4] = core::array::from_fn(|_| None);
     let mut requested_metadata = None;
     loop {
         match channel.receive().await {
@@ -434,20 +476,23 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                 pending = Value::Object(Map::new());
                 initialized = false;
                 requested_metadata = None;
+                for read in &mut rfid {
+                    read.reset();
+                }
             }
             U1Message::Initial(status) => {
                 current = status;
                 merge(&mut current, core::mem::replace(&mut pending, Value::Object(Map::new())));
                 initialized = true;
                 request_print_metadata(&mut current, &mut requested_metadata, &commands);
-                runtime.apply(&current, true, &mut armed, &mut previous_actions, &mut previous_operations);
+                runtime.apply(&current, true, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info);
                 runtime.set_connected(true);
             }
             U1Message::Update(status) => {
                 if initialized {
                     merge(&mut current, status);
                     request_print_metadata(&mut current, &mut requested_metadata, &commands);
-                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations);
+                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info);
                 } else {
                     merge(&mut pending, status);
                 }
@@ -457,7 +502,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     if let Some(object) = current.as_object_mut() {
                         object.insert("u1_print_metadata".into(), metadata);
                     }
-                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations);
+                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info);
                 }
             }
         }

@@ -6,6 +6,7 @@ pub mod manager;
 pub mod snapmaker_driver;
 mod snapmaker_comm;
 mod snapmaker_state;
+mod snapmaker_rfid;
 
 use alloc::{
     boxed::Box,
@@ -540,6 +541,8 @@ pub enum PrinterEventKind {
     SnapshotChanged { change: PrinterChange, snapshot: Box<PrinterSnapshot> },
     SlotTagScanned { slot_id: SlotId, tag_id: String, only_spool_id: bool },
     MaterialSlotPresenceChanged { changes: Vec<MaterialSlotPresenceChange> },
+    U1RfidInvalidated { slot_id: SlotId },
+    U1RfidReadFinished { slot_id: SlotId, generation: u64, tag_id: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -547,6 +550,14 @@ pub struct MaterialSlotPresenceChange {
     pub slot_id: SlotId,
     pub change: MaterialSlotPresenceChangeKind,
     pub spool_id: Option<String>,
+    pub u1_rfid: Option<U1LoadRfid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct U1LoadRfid {
+    pub generation: u64,
+    pub tag_id: Option<String>,
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
