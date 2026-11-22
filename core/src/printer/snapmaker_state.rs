@@ -110,7 +110,8 @@ impl U1Runtime {
         rfid: &mut [RfidLoad; 4],
         rfid_info: &mut [Option<Value>; 4],
     ) {
-        let mut snapshot = self.state.clone_snapshot();
+        let previous_snapshot = self.state.clone_snapshot();
+        let mut snapshot = previous_snapshot.clone();
         let mut changes = Vec::new();
         let mut rfid_invalidations = Vec::new();
         let mut rfid_events = Vec::new();
@@ -378,13 +379,20 @@ impl U1Runtime {
             self.saved_dirty.set(true);
         }
         drop(saved);
+        let pressure_advance_changed = pressure_advance != old_pressure_advance;
+        let slots_changed = snapshot.slot_groups != previous_snapshot.slot_groups || pressure_advance_changed;
         *self.pressure_advance.borrow_mut() = pressure_advance;
-        if snapshot != self.state.clone_snapshot() || pressure_advance != old_pressure_advance {
+        if initial || snapshot != previous_snapshot || pressure_advance_changed {
             self.state.replace(snapshot.clone(), spool_changed);
-            self.notify(PrinterEventKind::SnapshotChanged {
-                change: PrinterChange::All,
-                snapshot: Box::new(self.snapshot()),
-            });
+            // Print/progress/activity-only changes are visible through polling
+            // (for example the web app) and do not need to rebuild slot UI.
+            if slots_changed || initial {
+                let change = if initial { PrinterChange::All } else { PrinterChange::Slots };
+                self.notify(PrinterEventKind::SnapshotChanged {
+                    change,
+                    snapshot: Box::new(self.snapshot()),
+                });
+            }
         }
         for event in rfid_invalidations {
             self.notify(event);
