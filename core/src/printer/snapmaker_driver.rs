@@ -146,9 +146,10 @@ impl SnapmakerU1PrinterDriver {
                 return false;
             };
             let wanted: Vec<String> = rgb.iter().map(|color| format!("{color}{alpha:02X}")).collect();
-            filament.material_type == spool.material_type
-                && filament.material_subtype == spool.material_subtype
-                && filament.brand == spool.brand
+            let same_text = |a: &str, b: &str| a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase));
+            same_text(&filament.material_type, &spool.material_type)
+                && same_text(&filament.material_subtype, &spool.material_subtype)
+                && same_text(&filament.brand, &spool.brand)
                 && filament.color_codes.len() == wanted.len()
                 && filament.color_codes.iter().zip(&wanted).all(|(a, b)| a.eq_ignore_ascii_case(b))
         });
