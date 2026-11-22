@@ -231,6 +231,34 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
         );
         Ok(super::ReconnectSlotOutcome::MaterialUpdated)
     }
+    fn reconcile_unidentified_slot_on_connect(
+        &mut self,
+        slot_id: SlotId,
+        spool: &crate::spool_record::SpoolRecord,
+    ) -> PrinterResult<bool> {
+        let index = Self::slot_index(&slot_id)?;
+        let (connected, comparable) = self.runtime.state.with_snapshot(|snapshot| {
+            let slot = snapshot.slot_groups.first().and_then(|group| group.slots.get(index));
+            (
+                snapshot.connected,
+                slot.is_some_and(|slot| {
+                    slot.spool_id.as_deref() == Some(spool.id.as_str()) && matches!(&slot.filament, PrinterFilament::Known(_))
+                }),
+            )
+        });
+        if !connected {
+            return Err(PrinterError::PrinterUnavailable("Snapmaker U1 disconnected".into()));
+        }
+        if !comparable || self.configuration(index, spool)?.is_none() {
+            return Ok(false);
+        }
+        self.dispatch(PrinterCommand::UnassignSpoolFromSlot { slot_id })?;
+        info!(
+            "[{}] Snapmaker U1 slot {} spool {} unassigned: printer material does not match",
+            self.printer_number, index + 1, spool.id
+        );
+        Ok(true)
+    }
     fn dispatch(&mut self, command: PrinterCommand) -> PrinterResult<()> {
         match command {
             PrinterCommand::PrintControl(command) => {

@@ -488,6 +488,9 @@ pub trait PrinterDriver {
     fn reconcile_slot_on_connect(&mut self, _slot_id: SlotId, _spool: FullSpoolRecord, _temps: FilamentTemps) -> PrinterResult<ReconnectSlotOutcome> {
         Err(PrinterError::UnsupportedCommand("Reconnect slot reconciliation".into()))
     }
+    fn reconcile_unidentified_slot_on_connect(&mut self, _slot_id: SlotId, _spool: &crate::spool_record::SpoolRecord) -> PrinterResult<bool> {
+        Err(PrinterError::UnsupportedCommand("Unidentified reconnect slot reconciliation".into()))
+    }
     fn subscribe(&mut self, observer: Weak<RefCell<dyn PrinterObserver>>);
     fn start(&mut self, _framework: Rc<RefCell<Framework>>) {}
     fn acknowledge_slot_consumption_saved(&mut self, slot_id: &SlotId, consumed_since_load_saved_g: f32) -> PrinterResult<()> {
@@ -554,7 +557,7 @@ pub enum PrinterEventKind {
     MaterialSlotPresenceChanged { changes: Vec<MaterialSlotPresenceChange> },
     U1RfidInvalidated { slot_id: SlotId },
     U1RfidReadFinished { slot_id: SlotId, generation: u64, tag_id: Option<String> },
-    U1ReconnectTag { slot_id: SlotId, generation: u64, tag_id: String },
+    U1ReconnectSlot { slot_id: SlotId, generation: u64, tag_id: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

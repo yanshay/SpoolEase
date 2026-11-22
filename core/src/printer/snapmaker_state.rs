@@ -440,6 +440,19 @@ fn request_print_metadata(current: &mut Value, requested: &mut Option<String>, c
     }
 }
 
+/// Reconcile slots after connection without staging or synthesizing load/unload events.
+///
+/// Both sensors empty clears the assignment; missing sensor readings do not prove
+/// absence. With filament present, a known RFID identifies the spool: assign it
+/// if different, or update its printer configuration only if it differs. Without
+/// a known RFID, retain an existing assignment only if its material, subtype,
+/// brand and colors match the printer; otherwise unassign it without clearing
+/// printer settings. A configuration match is only an assumption, not a way to
+/// identify an unassigned spool. Normal connected operation remains unchanged.
+/// The main idea is deal with situations on disconnect/connect from printer in 
+/// case something changed while not connected, whether due to printer restart 
+/// or spoolease restart, and considering the fact on printer restart Snapmaker U1
+/// reapplies RFID info and overriding configured slot information if made
 fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad; 4], generations: &[u64; 4], pending: &mut [bool; 4]) {
     for (index, read) in rfid.iter().enumerate() {
         if !pending[index] {
@@ -460,13 +473,13 @@ fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad
             continue;
         }
         let detector = current.get("filament_detect");
-        let ready = detector.and_then(|v| v.get("state")).and_then(|v| v.get(index)).and_then(Value::as_u64) == Some(0);
+        let state = detector.and_then(|v| v.get("state")).and_then(|v| v.get(index)).and_then(Value::as_u64);
+        let ready = state.is_none() || state == Some(0);
         if (inlet == Some(true) || sensor == Some(true)) && ready {
-            if let Some(tag_id) = card_uid(detector.and_then(|v| v.get("info")).and_then(|v| v.get(index))) {
-                pending[index] = false;
-                let slot_id = super::SlotId::new(format!("snapmaker_u1:{index}"));
-                runtime.notify(PrinterEventKind::U1ReconnectTag { slot_id, generation: read.generation, tag_id });
-            }
+            let tag_id = card_uid(detector.and_then(|v| v.get("info")).and_then(|v| v.get(index)));
+            pending[index] = false;
+            let slot_id = super::SlotId::new(format!("snapmaker_u1:{index}"));
+            runtime.notify(PrinterEventKind::U1ReconnectSlot { slot_id, generation: read.generation, tag_id });
         }
     }
 }
