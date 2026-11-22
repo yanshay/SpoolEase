@@ -195,6 +195,17 @@ impl MaterialSlotSnapshot {
         }
         self.spool_id = Some(spool_id);
     }
+
+    pub fn assign_spool_with_consumption(&mut self, spool_id: String, consumed_since_weight_g: f32) {
+        if self.spool_id.as_deref() == Some(spool_id.as_str()) {
+            return;
+        }
+        // TODO: Save pending consumption for the previous spool before changing assignments.
+        self.assign_spool_id(spool_id);
+        self.consumed_since_load_g = 0.0;
+        self.consumed_since_load_saved_g = 0.0;
+        self.consumed_since_weight_g = consumed_since_weight_g;
+    }
 }
 
 pub type PrinterSnapshotState = Rc<PrinterSnapshotStateInner>;

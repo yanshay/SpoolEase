@@ -304,10 +304,7 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                 }
                 self.runtime.state.try_update(true, |snapshot| {
                     let slot = slot_in_snapshot_mut(snapshot, &slot_id).ok_or_else(|| PrinterError::SlotNotFound(slot_id.clone()))?;
-                    slot.assign_spool_id(spool.spool_rec.id.clone());
-                    slot.consumed_since_load_g = 0.0;
-                    slot.consumed_since_load_saved_g = 0.0;
-                    slot.consumed_since_weight_g = spool.spool_rec.consumed_since_weight;
+                    slot.assign_spool_with_consumption(spool.spool_rec.id.clone(), spool.spool_rec.consumed_since_weight);
                     Ok(())
                 })?;
                 info!(
