@@ -1739,6 +1739,27 @@ impl ViewModel {
         }
     }
 
+    fn ui_pressure_advance(value: &str) -> SharedString {
+        let (number, parenthesized) = match value.strip_prefix('(').and_then(|value| value.strip_suffix(')')) {
+            Some(number) => (number, true),
+            None => (value, false),
+        };
+        if let Ok(number) = number.parse::<f64>() {
+            if number.is_finite() {
+                let precision = if parenthesized { 3 } else { 4 };
+                let formatted = format!("{number:.precision$}");
+                let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+                let trimmed = if trimmed == "-0" { "0" } else { trimmed };
+                return if parenthesized {
+                    format!("({trimmed})").to_shared_string()
+                } else {
+                    trimmed.to_shared_string()
+                };
+            }
+        }
+        value.to_shared_string()
+    }
+
     fn ui_slot_group_from_snapshot(&self, group: &printer_domain::SlotGroupSnapshot) -> UiSlotGroup {
         let slots = group.slots.iter().map(|slot| self.ui_slot_from_snapshot(slot, None)).collect::<Vec<_>>();
         UiSlotGroup {
@@ -1807,7 +1828,7 @@ impl ViewModel {
             filament_has_alpha,
             spool_has_alpha,
             spool_colors: Self::ui_color_model_reusing_current(spool_colors, current.map(|slot| &slot.spool_colors)),
-            k: slot.pressure_advance_value.to_shared_string(),
+            k: Self::ui_pressure_advance(&slot.pressure_advance_value),
             k_meta: slot.pressure_advance_meta.to_shared_string(),
             tagged: slot.spool_id.is_some(),
             weight_display: self.weight_display_snapshot(slot).to_shared_string(),
@@ -2588,7 +2609,7 @@ impl ViewModel {
             slicer_name,
             temp_max,
             temp_min,
-            pa: slot.pressure_advance_value.to_shared_string(),
+            pa: Self::ui_pressure_advance(&slot.pressure_advance_value),
             pa_meta: slot.pressure_advance_meta.to_shared_string(),
         }
     }
