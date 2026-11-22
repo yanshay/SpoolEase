@@ -81,6 +81,7 @@ pub enum PrinterDisplayLayout {
     BambuToolchanger { main_group_id: String, slot_count: usize },
 }
 
+// This snapshot is persisted; changes to serialized fields require a backwards-compatibility decision.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PrinterSnapshot {
     pub id: PrinterId,
@@ -543,6 +544,7 @@ pub enum PrinterEventKind {
     MaterialSlotPresenceChanged { changes: Vec<MaterialSlotPresenceChange> },
     U1RfidInvalidated { slot_id: SlotId },
     U1RfidReadFinished { slot_id: SlotId, generation: u64, tag_id: Option<String> },
+    U1ReconnectTag { slot_id: SlotId, generation: u64, tag_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

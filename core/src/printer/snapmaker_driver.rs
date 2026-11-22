@@ -6,20 +6,19 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
-use framework::{debug, info, prelude::Framework, utils::SpawnerHeapExt, warn};
-use serde_json::{Value, json};
+use framework::{info, prelude::Framework, term_error, utils::SpawnerHeapExt, warn};
+use serde_json::json;
 
 use super::snapmaker_comm::snapmaker_u1_comm_task;
-use super::snapmaker_state::{U1Message, U1Runtime, U1SavedState, snapmaker_u1_messages_task};
+use super::snapmaker_state::{U1Message, U1Runtime, snapmaker_u1_messages_task};
 use super::{
     MaterialSlotSnapshot, PrintControlCommand, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterDriverKind, PrinterError, PrinterFilament,
-    PrinterId, PrinterObserver, PrinterPersistentStateLoadError, PrinterResult, PrinterSnapshot, PrinterSnapshotState, PrinterSnapshotStateInner,
+    PrinterId, PrinterObserver, PrinterResult, PrinterSnapshot, PrinterSnapshotState, PrinterSnapshotStateInner,
     SlotAssignMode, SlotGroupKind, SlotGroupSnapshot, SlotId, slot_in_snapshot_mut,
 };
 use crate::app_config::SnapmakerU1PrinterConfig;
-use crate::store::Store;
 
 pub(super) type U1Channel = Channel<NoopRawMutex, U1Message, 16>;
 pub(super) type U1CommandChannel = Channel<NoopRawMutex, Box<String>, 8>;
@@ -35,6 +34,14 @@ pub struct SnapmakerU1PrinterDriver {
 
 impl SnapmakerU1PrinterDriver {
     pub fn new(name: Option<String>, config: &SnapmakerU1PrinterConfig, printer_number: usize) -> PrinterResult<Self> {
+        let serial = config.serial.as_deref().unwrap_or_default().trim();
+        if serial.len() != 20 || !serial.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            term_error!(
+                "[{}] Invalid Snapmaker U1 serial number. Enter all 20 letters and digits in the printer configuration.",
+                printer_number
+            );
+            return Err(PrinterError::InvalidCommand("Snapmaker U1 serial must be 20 letters or digits".into()));
+        }
         let id = config.printer_id().map_err(PrinterError::InvalidCommand)?;
         let name = name
             .as_deref()
@@ -76,11 +83,7 @@ impl SnapmakerU1PrinterDriver {
                 number: printer_number,
                 state: Rc::new(PrinterSnapshotStateInner::new(snapshot)),
                 observers: RefCell::new(Vec::new()),
-                saved: RefCell::new(U1SavedState::default()),
-                saved_dirty: Cell::new(false),
-                pending_dirty: Cell::new(false),
                 restore_finished: Default::default(),
-                pressure_advance: RefCell::new([None; 4]),
             }),
             config: config.clone(),
             printer_number,
@@ -90,16 +93,8 @@ impl SnapmakerU1PrinterDriver {
     }
 
     fn state_path(&self) -> String {
-        const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        let mut hash = 0xcbf29ce484222325u64;
-        for byte in self.id.as_str().bytes() {
-            hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
-        }
-        let name: String = (0..8)
-            .rev()
-            .map(|shift| ALPHABET[((hash >> (shift * 5)) & 31) as usize] as char)
-            .collect();
-        format!("/state/{name}.u1/startup.jsn")
+        let serial = self.config.serial.as_deref().unwrap_or_default().trim();
+        format!("/state/{}.{}/{}-up.jsn", &serial[..8], &serial[8..11], &serial[11..16])
     }
 
     fn slot_index(slot_id: &SlotId) -> PrinterResult<usize> {
@@ -334,38 +329,5 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
     fn adjust_loaded_snapshot(&self, snapshot: &mut PrinterSnapshot) {
         snapshot.connected = false;
         snapshot.name = self.display_name();
-    }
-    fn private_state_dirty(&self) -> bool {
-        self.runtime.saved_dirty.get()
-    }
-    fn load_private_state(&mut self, state: Option<Value>, _store: &Rc<Store>) -> Result<(), PrinterPersistentStateLoadError> {
-        if let Some(state) = state {
-            *self.runtime.saved.borrow_mut() =
-                serde_json::from_value(state).map_err(|err| PrinterPersistentStateLoadError::Parse(format!("Invalid U1 printer state: {err}")))?;
-        }
-        Ok(())
-    }
-    fn prepare_private_state_store(&mut self) -> Result<Option<Value>, String> {
-        let state = serde_json::to_value(&*self.runtime.saved.borrow()).map_err(|err| format!("Failed to serialize U1 state: {err}"))?;
-        let dirty = self.runtime.saved_dirty.replace(false);
-        if dirty {
-            debug!(
-                "[{}] Snapmaker U1 dirty status: feeder/toolhead loaded state changed",
-                self.printer_number
-            );
-        }
-        if self.runtime.state.is_dirty() {
-            debug!("[{}] Snapmaker U1 dirty status: slot spool information changed", self.printer_number);
-        }
-        self.runtime.pending_dirty.set(self.runtime.pending_dirty.get() || dirty);
-        Ok(Some(state))
-    }
-    fn private_state_store_succeeded(&mut self) {
-        self.runtime.pending_dirty.set(false);
-    }
-    fn restore_private_state_after_failed_store(&mut self) {
-        if self.runtime.pending_dirty.replace(false) {
-            self.runtime.saved_dirty.set(true);
-        }
     }
 }

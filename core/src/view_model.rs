@@ -4008,6 +4008,23 @@ impl ViewModel {
                     let _ = self.dispatch_async_task(AppAsyncTaskRequest::ConfigureU1Rfid { printer_id, slot_id, generation });
                 }
             }
+            PrinterEventKind::U1ReconnectTag { slot_id, generation, tag_id } => {
+                let Some(spool_id) = self.store.get_spool_id_by_tag_id(&tag_id) else { return };
+                let Some((_, snapshot)) = self.printer_snapshot_by_id(&printer_id) else { return };
+                let assigned = snapshot.slot_groups.iter().flat_map(|group| &group.slots)
+                    .find(|slot| slot.id == slot_id).and_then(|slot| slot.spool_id.as_ref());
+                if assigned == Some(&spool_id) {
+                    return;
+                }
+                self.u1_rfid_loads.borrow_mut().insert((printer_id.clone(), slot_id.clone()), PendingU1Rfid {
+                    generation,
+                    tag_id: Some(tag_id),
+                    pending: false,
+                    staging_decided: true,
+                    handled: false,
+                });
+                let _ = self.dispatch_async_task(AppAsyncTaskRequest::ConfigureU1Rfid { printer_id, slot_id, generation });
+            }
         }
     }
 
@@ -5340,7 +5357,7 @@ enum AppAsyncTaskRequest {
     },
 }
 
-type AppAsyncTasksChannel = Channel<NoopRawMutex, AppAsyncTaskRequest, 5>;
+type AppAsyncTasksChannel = Channel<NoopRawMutex, AppAsyncTaskRequest, 10>;
 
 pub async fn app_async_task(view_model: Rc<RefCell<ViewModel>>) {
     info!("Main application async task started");

@@ -8,7 +8,7 @@ use crate::bambu::BambuPrinter;
 use crate::store::Store;
 
 use super::{
-    DriverSpecificQuery, DriverSpecificQueryResult, PRINTER_STATE_FILE_VERSION, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterError,
+    DriverSpecificQuery, DriverSpecificQueryResult, PRINTER_STATE_FILE_VERSION, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterDriverKind, PrinterError,
     PrinterId, PrinterObserver, PrinterPersistentStateLoadError, PrinterPersistentStatePayload, PrinterResult, PrinterRuntimePersistenceFuture,
     PrinterRuntimePersistenceRequestKind, PrinterSnapshot, PrinterSnapshotState, PrinterStateFile, SlotId, bambu_adapter::BambuPrinterDriver,
     fake_driver::FakePrinterDriver, sanitize_loaded_snapshot, snapmaker_driver::SnapmakerU1PrinterDriver,
@@ -238,6 +238,9 @@ impl PrinterManager {
         }
 
         debug!("[{printer_number}] Dirty status: Generic({generic_dirty}), Private({private_dirty})");
+        if driver.kind() == PrinterDriverKind::SnapmakerU1 && generic_dirty {
+            debug!("[{printer_number}] Snapmaker U1 dirty status: slot data changed");
+        }
 
         snapshot_state.begin_store();
         let state = PrinterStateFile {

@@ -11,10 +11,9 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use framework::info;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 pub(super) enum U1Message {
@@ -29,23 +28,14 @@ pub(super) struct U1Runtime {
     pub number: usize,
     pub state: PrinterSnapshotState,
     pub observers: RefCell<Vec<Weak<RefCell<dyn PrinterObserver>>>>,
-    pub saved: RefCell<U1SavedState>,
-    pub saved_dirty: Cell<bool>,
-    pub pending_dirty: Cell<bool>,
     pub restore_finished: Signal<NoopRawMutex, ()>,
-    pub pressure_advance: RefCell<[Option<f64>; 4]>,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct U1SlotLoaded {
     feeder: bool,
     toolhead: bool,
     loaded: bool,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub(super) struct U1SavedState {
-    slots: [U1SlotLoaded; 4],
 }
 
 fn card_uid(info: Option<&Value>) -> Option<String> {
@@ -59,14 +49,7 @@ fn card_uid(info: Option<&Value>) -> Option<String> {
 
 impl U1Runtime {
     pub(super) fn snapshot(&self) -> super::PrinterSnapshot {
-        let mut snapshot = self.state.clone_snapshot();
-        let values = self.pressure_advance.borrow();
-        if let Some(group) = snapshot.slot_groups.first_mut() {
-            for (slot, value) in group.slots.iter_mut().zip(values.iter()) {
-                slot.pressure_advance_value = value.map(|value| value.to_string()).unwrap_or_default();
-            }
-        }
-        snapshot
+        self.state.clone_snapshot()
     }
 
     pub(super) fn notify(&self, kind: PrinterEventKind) {
@@ -92,10 +75,6 @@ impl U1Runtime {
                     snapshot.printer_activity = None;
                 }
             });
-            if !connected {
-                *self.pressure_advance.borrow_mut() = [None; 4];
-                self.notify(PrinterEventKind::SnapshotChanged { change: PrinterChange::Slots, snapshot: Box::new(self.snapshot()) });
-            }
             self.notify(PrinterEventKind::ConnectivityChanged { connected });
         }
     }
@@ -109,17 +88,14 @@ impl U1Runtime {
         previous_operations: &mut [Option<alloc::string::String>; 4],
         rfid: &mut [RfidLoad; 4],
         rfid_info: &mut [Option<Value>; 4],
+        tracked: &mut [U1SlotLoaded; 4],
+        reconciled: &mut [bool; 4],
     ) {
         let previous_snapshot = self.state.clone_snapshot();
         let mut snapshot = previous_snapshot.clone();
         let mut changes = Vec::new();
         let mut rfid_invalidations = Vec::new();
         let mut rfid_events = Vec::new();
-        let mut saved = self.saved.borrow_mut();
-        let mut loaded_changed = false;
-        let mut spool_changed = false;
-        let old_pressure_advance = *self.pressure_advance.borrow();
-        let mut pressure_advance = old_pressure_advance;
         if let Some(group) = snapshot.slot_groups.first_mut() {
             for (index, slot) in group.slots.iter_mut().enumerate() {
                 let key = format!("extruder{index}");
@@ -149,22 +125,23 @@ impl U1Runtime {
                     .get(format!("filament_motion_sensor e{index}_filament"))
                     .and_then(|v| v.get("filament_detected"))
                     .and_then(Value::as_bool);
-                if let Some(inlet) = inlet {
-                    let old = saved.slots[index];
+                let initial_slot = initial || !reconciled[index];
+                if let Some(inlet) = inlet && (!initial_slot || sensor.is_some()) {
+                    let old = tracked[index];
                     let mut new = old;
                     let action_changed = action.is_some() && previous_actions[index].as_deref() != action;
                     let operation_changed = operation.is_some() && previous_operations[index].as_deref() != operation;
                     let completed = |value| matches!(value, Some("load_finish" | "manual_sta_finish" | "unload_finish"));
-                    let completed_operation = if (initial || action_changed) && completed(action) {
+                    let completed_operation = if (initial_slot || action_changed) && completed(action) {
                         action
-                    } else if (initial || operation_changed) && completed(operation) {
+                    } else if (initial_slot || operation_changed) && completed(operation) {
                         operation
                     } else {
                         None
                     };
                     if !inlet {
                         new.feeder = false;
-                    } else if action == Some("preload_finish") && (initial || action_changed) {
+                    } else if action == Some("preload_finish") && (initial_slot || action_changed) {
                         new.feeder = true;
                     }
                     let auto_feeder = inlet
@@ -179,16 +156,16 @@ impl U1Runtime {
                         }
                         Some("unload_finish") => {
                             new.toolhead = false;
-                            if auto_feeder && (initial || old.toolhead) {
+                            if auto_feeder && (initial_slot || old.toolhead) {
                                 new.feeder = true;
                             }
                         }
                         _ => {}
                     }
-                    if initial && action == Some("preload_finish") && completed_operation.is_none() {
+                    if initial_slot && action == Some("preload_finish") && completed_operation.is_none() {
                         new.toolhead = false;
                     }
-                    if !initial {
+                    if !initial_slot {
                         if let Some(completed_operation) = completed_operation {
                             info!("[{}] Snapmaker U1 slot {} operation {}", self.number, index + 1, completed_operation);
                         }
@@ -197,16 +174,18 @@ impl U1Runtime {
                         }
                     }
                     let was_loaded = old.loaded;
-                    // On reconnect, current sensor readings can show a spool was removed while offline.
-                    if initial && !inlet && sensor == Some(false) {
-                        new.toolhead = false;
+                    // Seed the transition baseline from live sensors, without synthesizing operations.
+                    if initial_slot {
+                        new.feeder = inlet;
+                        if let Some(sensor) = sensor {
+                            new.toolhead = sensor;
+                        }
                     }
                     new.loaded = new.feeder || new.toolhead;
                     let is_loaded = new.loaded;
-                    if initial {
+                    if initial_slot {
                         armed[index] = !is_loaded && !loading_in_progress(action);
-                        if !is_loaded && (!inlet && sensor == Some(false) || completed_operation == Some("unload_finish")) && slot.spool_id.is_some()
-                        {
+                        if !inlet && sensor == Some(false) && slot.spool_id.is_some() {
                             info!(
                                 "[{}] Snapmaker U1 slot {} is empty after connection; clearing spool {}",
                                 self.number,
@@ -217,7 +196,6 @@ impl U1Runtime {
                             slot.consumed_since_load_g = 0.0;
                             slot.consumed_since_load_saved_g = 0.0;
                             slot.consumed_since_weight_g = 0.0;
-                            spool_changed = true;
                         }
                     } else {
                         if was_loaded && !is_loaded {
@@ -227,7 +205,6 @@ impl U1Runtime {
                             slot.consumed_since_load_g = 0.0;
                             slot.consumed_since_load_saved_g = 0.0;
                             slot.consumed_since_weight_g = 0.0;
-                            spool_changed |= spool_id.is_some();
                             changes.push(MaterialSlotPresenceChange {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Removed,
@@ -256,10 +233,8 @@ impl U1Runtime {
                             armed[index] = true;
                         }
                     }
-                    if old != new {
-                        saved.slots[index] = new;
-                        loaded_changed = true;
-                    }
+                    tracked[index] = new;
+                    reconciled[index] = true;
                     previous_actions[index] = action.map(ToString::to_string);
                     previous_operations[index] = operation.map(ToString::to_string);
                 }
@@ -269,17 +244,21 @@ impl U1Runtime {
                     format!("extruder{index}")
                 };
                 let tool = data.get(&extruder).and_then(|v| v.get("state")).and_then(Value::as_str);
-                pressure_advance[index] = data.get(&extruder).and_then(|v| v.get("pressure_advance")).and_then(Value::as_f64).filter(|v| v.is_finite());
-                slot.state = match (sensor, tool, inlet, action) {
-                    (Some(true), Some("ACTIVATE"), _, _) => SlotState::Loaded,
-                    (Some(true), Some("PARKED"), _, _) => SlotState::InTool,
-                    (Some(true), _, _, _) => SlotState::Unknown,
-                    (Some(false), _, Some(false), _) => SlotState::Empty,
-                    (Some(false), _, Some(true), Some("preload_finish")) => SlotState::Ready,
-                    (Some(false), _, Some(true), Some("preload_prepare" | "preload_feeding")) => SlotState::Reading,
-                    (Some(false), _, Some(true), _) => SlotState::Occupied,
-                    _ => SlotState::Unknown,
-                };
+                if let Some(value) = data.get(&extruder).and_then(|v| v.get("pressure_advance")).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+                    slot.pressure_advance_value = value.to_string();
+                }
+                if sensor.is_some() && inlet.is_some() {
+                    slot.state = match (sensor, tool, inlet, action) {
+                        (Some(true), Some("ACTIVATE"), _, _) => SlotState::Loaded,
+                        (Some(true), Some("PARKED"), _, _) => SlotState::InTool,
+                        (Some(true), _, _, _) => SlotState::Unknown,
+                        (Some(false), _, Some(false), _) => SlotState::Empty,
+                        (Some(false), _, Some(true), Some("preload_finish")) => SlotState::Ready,
+                        (Some(false), _, Some(true), Some("preload_prepare" | "preload_feeding")) => SlotState::Reading,
+                        (Some(false), _, Some(true), _) => SlotState::Occupied,
+                        _ => SlotState::Unknown,
+                    };
+                }
                 let config = data.get("print_task_config");
                 let field = |name: &str| {
                     config
@@ -288,40 +267,42 @@ impl U1Runtime {
                         .and_then(Value::as_str)
                         .filter(|v| !v.is_empty() && *v != "NONE")
                 };
-                slot.filament = if let Some(material) = field("filament_type") {
-                    let multi = config.and_then(|v| v.get("filament_color_multi")).and_then(|v| v.get(index));
-                    let alpha = multi
-                        .and_then(|v| v.get("alpha"))
-                        .and_then(Value::as_u64)
-                        .filter(|v| *v <= 255)
-                        .unwrap_or(255);
-                    let colors = multi
-                        .and_then(|v| v.get("colors"))
-                        .and_then(Value::as_array)
-                        .map(|colors| {
-                            colors
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .filter(|color| color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                                .map(|color| format!("{color}{alpha:02X}"))
-                                .collect::<Vec<_>>()
+                if config.and_then(|v| v.get("filament_type")).and_then(|v| v.get(index)).is_some() {
+                    slot.filament = if let Some(material) = field("filament_type") {
+                        let multi = config.and_then(|v| v.get("filament_color_multi")).and_then(|v| v.get(index));
+                        let alpha = multi
+                            .and_then(|v| v.get("alpha"))
+                            .and_then(Value::as_u64)
+                            .filter(|v| *v <= 255)
+                            .unwrap_or(255);
+                        let colors = multi
+                            .and_then(|v| v.get("colors"))
+                            .and_then(Value::as_array)
+                            .map(|colors| {
+                                colors
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .filter(|color| color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                                    .map(|color| format!("{color}{alpha:02X}"))
+                                    .collect::<Vec<_>>()
+                            })
+                            .filter(|colors| !colors.is_empty())
+                            .unwrap_or_else(|| {
+                                field("filament_color_rgba")
+                                    .map(|color| alloc::vec![color.to_string()])
+                                    .unwrap_or_default()
+                            });
+                        PrinterFilament::Known(PrinterFilamentInfo {
+                            material_type: material.into(),
+                            material_subtype: field("filament_sub_type").unwrap_or_default().into(),
+                            brand: field("filament_vendor").unwrap_or_default().into(),
+                            color_codes: colors,
+                            ..Default::default()
                         })
-                        .filter(|colors| !colors.is_empty())
-                        .unwrap_or_else(|| {
-                            field("filament_color_rgba")
-                                .map(|color| alloc::vec![color.to_string()])
-                                .unwrap_or_default()
-                        });
-                    PrinterFilament::Known(PrinterFilamentInfo {
-                        material_type: material.into(),
-                        material_subtype: field("filament_sub_type").unwrap_or_default().into(),
-                        brand: field("filament_vendor").unwrap_or_default().into(),
-                        color_codes: colors,
-                        ..Default::default()
-                    })
-                } else {
-                    PrinterFilament::Unknown
-                };
+                    } else {
+                        PrinterFilament::Unknown
+                    };
+                }
             }
         }
         snapshot.printer_activity = data
@@ -375,15 +356,9 @@ impl U1Runtime {
                 }
             }
         }
-        if loaded_changed {
-            self.saved_dirty.set(true);
-        }
-        drop(saved);
-        let pressure_advance_changed = pressure_advance != old_pressure_advance;
-        let slots_changed = snapshot.slot_groups != previous_snapshot.slot_groups || pressure_advance_changed;
-        *self.pressure_advance.borrow_mut() = pressure_advance;
-        if initial || snapshot != previous_snapshot || pressure_advance_changed {
-            self.state.replace(snapshot.clone(), spool_changed);
+        let slots_changed = snapshot.slot_groups != previous_snapshot.slot_groups;
+        if initial || snapshot != previous_snapshot {
+            self.state.replace(snapshot.clone(), slots_changed);
             // Print/progress/activity-only changes are visible through polling
             // (for example the web app) and do not need to rebuild slot UI.
             if slots_changed || initial {
@@ -465,6 +440,37 @@ fn request_print_metadata(current: &mut Value, requested: &mut Option<String>, c
     }
 }
 
+fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad; 4], generations: &[u64; 4], pending: &mut [bool; 4]) {
+    for (index, read) in rfid.iter().enumerate() {
+        if !pending[index] {
+            continue;
+        }
+        if read.generation != generations[index] {
+            pending[index] = false;
+            continue;
+        }
+        let key = format!("extruder{index}");
+        let feeder = current.get("filament_feed left").and_then(|v| v.get(&key))
+            .or_else(|| current.get("filament_feed right").and_then(|v| v.get(&key)));
+        let inlet = feeder.and_then(|v| v.get("filament_detected")).and_then(Value::as_bool);
+        let sensor = current.get(format!("filament_motion_sensor e{index}_filament"))
+            .and_then(|v| v.get("filament_detected")).and_then(Value::as_bool);
+        if inlet == Some(false) && sensor == Some(false) {
+            pending[index] = false;
+            continue;
+        }
+        let detector = current.get("filament_detect");
+        let ready = detector.and_then(|v| v.get("state")).and_then(|v| v.get(index)).and_then(Value::as_u64) == Some(0);
+        if (inlet == Some(true) || sensor == Some(true)) && ready {
+            if let Some(tag_id) = card_uid(detector.and_then(|v| v.get("info")).and_then(|v| v.get(index))) {
+                pending[index] = false;
+                let slot_id = super::SlotId::new(format!("snapmaker_u1:{index}"));
+                runtime.notify(PrinterEventKind::U1ReconnectTag { slot_id, generation: read.generation, tag_id });
+            }
+        }
+    }
+}
+
 pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: Rc<U1Channel>, commands: Rc<U1CommandChannel>) {
     runtime.restore_finished.wait().await;
     let mut current = Value::Object(Map::new());
@@ -475,6 +481,10 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
     let mut previous_operations = [None, None, None, None];
     let mut rfid: [RfidLoad; 4] = core::array::from_fn(|_| RfidLoad::default());
     let mut rfid_info: [Option<Value>; 4] = core::array::from_fn(|_| None);
+    let mut tracked = [U1SlotLoaded::default(); 4];
+    let mut reconciled = [false; 4];
+    let mut connect_tags_pending = [false; 4];
+    let mut connect_tag_generations = [0; 4];
     let mut requested_metadata = None;
     loop {
         match channel.receive().await {
@@ -484,6 +494,8 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                 pending = Value::Object(Map::new());
                 initialized = false;
                 requested_metadata = None;
+                connect_tags_pending.fill(false);
+                reconciled.fill(false);
                 for read in &mut rfid {
                     read.reset();
                 }
@@ -493,14 +505,20 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                 merge(&mut current, core::mem::replace(&mut pending, Value::Object(Map::new())));
                 initialized = true;
                 request_print_metadata(&mut current, &mut requested_metadata, &commands);
-                runtime.apply(&current, true, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info);
+                runtime.apply(&current, true, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                 runtime.set_connected(true);
+                connect_tags_pending.fill(true);
+                for (generation, read) in connect_tag_generations.iter_mut().zip(&rfid) {
+                    *generation = read.generation;
+                }
+                reconcile_connect_tags(&runtime, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
             }
             U1Message::Update(status) => {
                 if initialized {
                     merge(&mut current, status);
                     request_print_metadata(&mut current, &mut requested_metadata, &commands);
-                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info);
+                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                    reconcile_connect_tags(&runtime, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
                 } else {
                     merge(&mut pending, status);
                 }
@@ -510,7 +528,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     if let Some(object) = current.as_object_mut() {
                         object.insert("u1_print_metadata".into(), metadata);
                     }
-                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info);
+                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                 }
             }
         }
