@@ -196,6 +196,41 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
     fn snapshot(&self) -> PrinterSnapshot {
         self.runtime.snapshot()
     }
+    fn reconcile_slot_on_connect(
+        &mut self,
+        slot_id: SlotId,
+        spool: crate::spool_record::FullSpoolRecord,
+        temps: super::FilamentTemps,
+    ) -> PrinterResult<super::ReconnectSlotOutcome> {
+        let index = Self::slot_index(&slot_id)?;
+        if !self.runtime.state.with_snapshot(|snapshot| snapshot.connected) {
+            return Err(PrinterError::PrinterUnavailable("Snapmaker U1 disconnected".into()));
+        }
+        let same_spool = self.runtime.state.with_snapshot(|snapshot| {
+            snapshot.slot_groups.first().and_then(|group| group.slots.get(index))
+                .and_then(|slot| slot.spool_id.as_deref()) == Some(spool.spool_rec.id.as_str())
+        });
+        if !same_spool {
+            self.dispatch(PrinterCommand::AssignMaterialToSlot {
+                slot_id,
+                spool,
+                temps,
+                mode: SlotAssignMode::WritePrinterMaterial,
+            })?;
+            return Ok(super::ReconnectSlotOutcome::SpoolAssigned);
+        }
+        let Some(command) = self.configuration(index, &spool.spool_rec)? else {
+            return Ok(super::ReconnectSlotOutcome::Unchanged);
+        };
+        self.commands
+            .try_send(Box::new(command))
+            .map_err(|err| PrinterError::DriverError(format!("Failed to queue U1 configuration: {err:?}")))?;
+        info!(
+            "[{}] Snapmaker U1 slot {} updating material for existing spool {}",
+            self.printer_number, index + 1, spool.spool_rec.id
+        );
+        Ok(super::ReconnectSlotOutcome::MaterialUpdated)
+    }
     fn dispatch(&mut self, command: PrinterCommand) -> PrinterResult<()> {
         match command {
             PrinterCommand::PrintControl(command) => {

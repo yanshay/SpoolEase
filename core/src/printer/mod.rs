@@ -435,6 +435,13 @@ pub enum SlotAssignMode {
     WritePrinterMaterial,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectSlotOutcome {
+    Unchanged,
+    MaterialUpdated,
+    SpoolAssigned,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverSpecificCommand {
     Bambu(crate::bambu::driver_specific::BambuDriverCommand),
@@ -478,6 +485,9 @@ pub trait PrinterDriver {
     fn snapshot_state(&self) -> PrinterSnapshotState;
     fn snapshot(&self) -> PrinterSnapshot;
     fn dispatch(&mut self, command: PrinterCommand) -> PrinterResult<()>;
+    fn reconcile_slot_on_connect(&mut self, _slot_id: SlotId, _spool: FullSpoolRecord, _temps: FilamentTemps) -> PrinterResult<ReconnectSlotOutcome> {
+        Err(PrinterError::UnsupportedCommand("Reconnect slot reconciliation".into()))
+    }
     fn subscribe(&mut self, observer: Weak<RefCell<dyn PrinterObserver>>);
     fn start(&mut self, _framework: Rc<RefCell<Framework>>) {}
     fn acknowledge_slot_consumption_saved(&mut self, slot_id: &SlotId, consumed_since_load_saved_g: f32) -> PrinterResult<()> {

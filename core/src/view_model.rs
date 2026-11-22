@@ -211,6 +211,7 @@ struct PendingU1Rfid {
     pending: bool,
     staging_decided: bool,
     handled: bool,
+    reconnect: bool,
 }
 
 pub trait StoreBackupPlaintextSink {
@@ -3396,6 +3397,7 @@ impl ViewModel {
         spool_id: String,
         only_spool_id: bool,
         u1_generation: Option<u64>,
+        reconnect: bool,
     ) {
         let (manager_index, snapshot) = match view_model.borrow().printer_snapshot_by_id(&printer_id) {
             Some(snapshot) => snapshot,
@@ -3434,13 +3436,16 @@ impl ViewModel {
             return;
         }
 
+        let same_spool_on_connect = reconnect && snapshot.slot_groups.iter().flat_map(|group| &group.slots)
+            .find(|slot| slot.id == slot_id)
+            .and_then(|slot| slot.spool_id.as_deref()) == Some(spool_id.as_str());
         let store = view_model.borrow().store.clone();
         if let Some(spool_rec) = store.get_spool_by_id(&spool_id) {
             let mut full_spool_rec = FullSpoolRecord {
                 spool_rec,
                 spool_rec_ext: SpoolRecordExt::default(),
             };
-            if !only_spool_id && full_spool_rec.spool_rec.ext_has_k {
+            if !same_spool_on_connect && !only_spool_id && full_spool_rec.spool_rec.ext_has_k {
                 match store.get_spool_ext_by_id(&spool_id).await {
                     Ok(spool_rec_ext) => {
                         full_spool_rec.spool_rec_ext = spool_rec_ext;
@@ -3467,30 +3472,45 @@ impl ViewModel {
                 }
             }
 
-            let filament_info = view_model
+            let dispatch_result = if same_spool_on_connect {
+                view_model.borrow().printer_manager.borrow_mut().reconcile_slot_on_connect_by_id(
+                    &printer_id, slot_id.clone(), full_spool_rec.clone(), FilamentTemps::default(),
+                )
+            } else if let Some(filament_info) = view_model
                 .borrow()
-                .get_filament_info(&full_spool_rec.spool_rec.slicer_filament, Some(&full_spool_rec.spool_rec.material_type));
-            if let Some(filament_info) = filament_info {
+                .get_filament_info(&full_spool_rec.spool_rec.slicer_filament, Some(&full_spool_rec.spool_rec.material_type))
+            {
                 let mode = if only_spool_id {
                     SlotAssignMode::SpoolIdOnly
                 } else {
                     SlotAssignMode::WritePrinterMaterial
                 };
-                let dispatch_result = view_model.borrow().printer_manager.borrow_mut().dispatch_by_id(
+                let temps = FilamentTemps {
+                    nozzle_min_c: Some(filament_info.nozzle_temp_low as u32),
+                    nozzle_max_c: Some(filament_info.nozzle_temp_high as u32),
+                };
+                view_model.borrow().printer_manager.borrow_mut().dispatch_by_id(
                     &printer_id,
                     PrinterCommand::AssignMaterialToSlot {
                         slot_id: slot_id.clone(),
                         spool: full_spool_rec.clone(),
-                        temps: FilamentTemps {
-                            nozzle_min_c: Some(filament_info.nozzle_temp_low as u32),
-                            nozzle_max_c: Some(filament_info.nozzle_temp_high as u32),
-                        },
+                        temps,
                         mode,
                     },
+                ).map(|()| printer_domain::ReconnectSlotOutcome::SpoolAssigned)
+            } else {
+                error!("Failed to resolve filament temps for spool {spool_id}");
+                ui_app_state.invoke_slot_operation_failed(
+                    "Configure".into(),
+                    full_slot_description.into(),
+                    slint::format!("Spool {spool_id} Missing Required Information"),
                 );
-                match dispatch_result {
-                    Ok(()) => {
-                        if !full_spool_rec.spool_rec.actual_location.is_empty() {
+                return;
+            };
+            match dispatch_result {
+                    Ok(printer_domain::ReconnectSlotOutcome::Unchanged) => {}
+                    Ok(outcome) => {
+                        if outcome == printer_domain::ReconnectSlotOutcome::SpoolAssigned && !full_spool_rec.spool_rec.actual_location.is_empty() {
                             let mut spool_rec = Box::new(full_spool_rec.spool_rec.clone());
                             spool_rec.actual_location = String::new();
                             let _ = view_model.borrow().dispatch_async_task(AppAsyncTaskRequest::UpdateSpoolRec {
@@ -3516,14 +3536,6 @@ impl ViewModel {
                     Err(err) => {
                         ui_app_state.invoke_slot_operation_failed("Configure".into(), full_slot_description.into(), slint::format!("{err:?}"))
                     }
-                }
-            } else {
-                error!("Failed to resolve filament temps for spool {spool_id}");
-                ui_app_state.invoke_slot_operation_failed(
-                    "Configure".into(),
-                    full_slot_description.into(),
-                    slint::format!("Spool {spool_id} Missing Required Information"),
-                );
             }
         } else {
             error!("Spool {spool_id} not found when trying to configure slot {}", slot_id.as_str());
@@ -3678,6 +3690,7 @@ impl ViewModel {
                     spool_id.clone(),
                     false,
                     None,
+                    false,
                 )
                 .await;
             } else if let Some(rfid) = &inserted_change.u1_rfid {
@@ -3718,7 +3731,7 @@ impl ViewModel {
     }
 
     async fn configure_u1_rfid_async(view_model: Rc<RefCell<ViewModel>>, printer_id: PrinterId, slot_id: SlotId, generation: u64) {
-        let tag_id = {
+        let (tag_id, reconnect) = {
             let vm = view_model.borrow();
             let mut loads = vm.u1_rfid_loads.borrow_mut();
             let Some(load) = loads.get_mut(&(printer_id.clone(), slot_id.clone())) else { return };
@@ -3726,13 +3739,13 @@ impl ViewModel {
                 return;
             }
             load.handled = true;
-            load.tag_id.clone()
+            (load.tag_id.clone(), load.reconnect)
         };
         if let Some(tag_id) = tag_id {
             let spool_id = view_model.borrow().store.get_spool_id_by_tag_id(&tag_id);
             if let Some(spool_id) = spool_id {
                 info!("Snapmaker U1 slot {} RFID {} matched spool {}", slot_id.as_str(), tag_id, spool_id);
-                Self::configure_slot_with_spool_async(view_model, printer_id, slot_id, spool_id, false, Some(generation)).await;
+                Self::configure_slot_with_spool_async(view_model, printer_id, slot_id, spool_id, false, Some(generation), reconnect).await;
             } else {
                 info!("Snapmaker U1 slot {} RFID {} has no linked spool", slot_id.as_str(), tag_id);
             }
@@ -4030,11 +4043,7 @@ impl ViewModel {
                 }
             }
             PrinterEventKind::U1ReconnectTag { slot_id, generation, tag_id } => {
-                let Some(spool_id) = self.store.get_spool_id_by_tag_id(&tag_id) else { return };
-                let Some((_, snapshot)) = self.printer_snapshot_by_id(&printer_id) else { return };
-                let assigned = snapshot.slot_groups.iter().flat_map(|group| &group.slots)
-                    .find(|slot| slot.id == slot_id).and_then(|slot| slot.spool_id.as_ref());
-                if assigned == Some(&spool_id) {
+                if self.store.get_spool_id_by_tag_id(&tag_id).is_none() {
                     return;
                 }
                 self.u1_rfid_loads.borrow_mut().insert((printer_id.clone(), slot_id.clone()), PendingU1Rfid {
@@ -4043,6 +4052,7 @@ impl ViewModel {
                     pending: false,
                     staging_decided: true,
                     handled: false,
+                    reconnect: true,
                 });
                 let _ = self.dispatch_async_task(AppAsyncTaskRequest::ConfigureU1Rfid { printer_id, slot_id, generation });
             }
@@ -4140,6 +4150,7 @@ impl ViewModel {
                     pending: rfid.pending,
                     staging_decided: false,
                     handled: false,
+                    reconnect: false,
                 });
             }
         }
@@ -5420,7 +5431,7 @@ pub async fn app_async_task(view_model: Rc<RefCell<ViewModel>>) {
                 slot_id,
                 spool_id,
                 only_spool_id,
-            } => ViewModel::configure_slot_with_spool_async(view_model.clone(), printer_id, slot_id, spool_id, only_spool_id, None).await,
+            } => ViewModel::configure_slot_with_spool_async(view_model.clone(), printer_id, slot_id, spool_id, only_spool_id, None, false).await,
             AppAsyncTaskRequest::HandleMaterialSlotPresenceChanged { printer_id, changes, u1_staging_selected } => {
                 ViewModel::handle_material_slot_presence_changed_async(view_model.clone(), printer_id, changes, u1_staging_selected).await
             }

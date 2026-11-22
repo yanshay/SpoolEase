@@ -120,6 +120,20 @@ impl PrinterManager {
             .dispatch(command)
     }
 
+    pub fn reconcile_slot_on_connect_by_id(
+        &mut self,
+        printer_id: &PrinterId,
+        slot_id: SlotId,
+        spool: crate::spool_record::FullSpoolRecord,
+        temps: super::FilamentTemps,
+    ) -> PrinterResult<super::ReconnectSlotOutcome> {
+        self.printers
+            .iter_mut()
+            .find(|printer| printer.id() == printer_id)
+            .ok_or_else(|| PrinterError::PrinterUnavailable(format!("printer id {}", printer_id.as_str())))?
+            .reconcile_slot_on_connect(slot_id, spool, temps)
+    }
+
     pub fn acknowledge_slot_consumption_saved_by_id(
         &mut self,
         printer_id: &PrinterId,
