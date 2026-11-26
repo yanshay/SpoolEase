@@ -4265,7 +4265,11 @@ impl ViewModel {
 
     fn weight_display_snapshot(&self, slot: &printer_domain::MaterialSlotSnapshot) -> String {
         if let Some(weight_left) = self.weight_left_snapshot(slot) {
-            format!("{:.1}g", weight_left)
+            if slot.estimated_unconverted_g > 0.0 {
+                format!("~{:.1}g", (weight_left - slot.estimated_unconverted_g).max(0.0))
+            } else {
+                format!("{:.1}g", weight_left)
+            }
         } else if slot.consumed_since_load_g != 0.0 {
             format!("-{:.1}g", slot.consumed_since_load_g)
         } else {
@@ -4943,7 +4947,7 @@ async fn load_persistent_printer_state(
     store: &Rc<Store>,
     manager_index: usize,
 ) -> Result<bool, printer_domain::PrinterPersistentStateLoadError> {
-    let (printer_number, path) = {
+    let (printer_number, path, alternate) = {
         let view_model_borrow = view_model.borrow();
         let printer_manager = view_model_borrow.printer_manager.borrow();
         let Some(printer_number) = printer_manager.printer_number_at(manager_index) else {
@@ -4954,9 +4958,56 @@ async fn load_persistent_printer_state(
         let Some(path) = printer_manager.persistent_state_path_at(manager_index) else {
             return Ok(false);
         };
-        (printer_number, path)
+        let alternate = printer_manager.alternates_persistent_state_at(manager_index)
+            .then(|| PrinterManager::alternate_persistent_state_path(&path));
+        (printer_number, path, alternate)
     };
     validate_persistent_printer_state_path(view_model, manager_index, &path).map_err(printer_domain::PrinterPersistentStateLoadError::Other)?;
+
+    if let Some(alternate) = alternate {
+        validate_persistent_printer_state_path(view_model, manager_index, &alternate)
+            .map_err(printer_domain::PrinterPersistentStateLoadError::Other)?;
+        let mut copies = Vec::new();
+        let mut invalid_copy = false;
+        {
+            let file_store = framework.borrow().file_store();
+            let mut file_store = file_store.lock().await;
+            for (parity, path) in [path, alternate].into_iter().enumerate() {
+                if let Ok(contents) = file_store.read_file_str(&path).await {
+                    match serde_json::from_str::<printer_domain::PrinterStateFile>(&contents) {
+                        Ok(state) if state.revision % 2 == parity as u64 => copies.push((state.revision, contents)),
+                        _ => {
+                            framework::debug!("TEMP: U1 {printer_number} rejected state copy {path}");
+                            warn!("[{printer_number}] Ignoring invalid U1 state copy {path}");
+                            invalid_copy = true;
+                        }
+                    }
+                }
+            }
+        }
+        copies.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut load_error = None;
+        for (revision, contents) in copies {
+            match view_model.borrow().printer_manager.borrow_mut().load_persistent_state_at(manager_index, &contents, store) {
+                Ok(()) => {
+                    framework::debug!("TEMP: U1 {printer_number} restored state revision {revision}");
+                    term_info!("[{printer_number}] Restored printer state from SDCard");
+                    return Ok(true);
+                }
+                Err(err) => {
+                    framework::debug!("TEMP: U1 {printer_number} could not restore state revision {revision}: {err:?}");
+                    load_error = Some(err);
+                }
+            }
+        }
+        return match load_error {
+            Some(err) => Err(err),
+            None if invalid_copy => Err(printer_domain::PrinterPersistentStateLoadError::Parse(
+                format!("[{printer_number}] No valid Snapmaker U1 state copy"),
+            )),
+            None => Ok(false),
+        };
+    }
 
     let mut err_str = String::new();
     for trial in 1..=3 {
@@ -5273,13 +5324,14 @@ pub async fn store_printers_consume(view_model: Rc<RefCell<ViewModel>>) {
         return;
     }
     loop {
-        let pending_consumption = {
+        let (pending_consumption, pending_spool_consumption) = {
             let view_model_borrow = view_model.borrow();
             let printer_manager = view_model_borrow.printer_manager.borrow();
-            (0..printer_manager.len())
+            let slots = (0..printer_manager.len())
                 .filter_map(|printer_index| printer_manager.snapshot_state_at(printer_index))
                 .flat_map(|snapshot_state| {
                     snapshot_state.with_snapshot(|snapshot| {
+                        let uses_slot_debits = snapshot.kind != printer_domain::PrinterDriverKind::SnapmakerU1;
                         let printer_id = snapshot.id.clone();
                         snapshot
                             .slot_groups
@@ -5287,6 +5339,9 @@ pub async fn store_printers_consume(view_model: Rc<RefCell<ViewModel>>) {
                             .flat_map(move |group| {
                                 let printer_id = printer_id.clone();
                                 group.slots.iter().filter_map(move |slot| {
+                                    if !uses_slot_debits {
+                                        return None;
+                                    }
                                     let spool_id = slot.spool_id.clone()?;
                                     if slot.consumed_since_load_g == 0.0 || slot.consumed_since_load_saved_g == slot.consumed_since_load_g {
                                         return None;
@@ -5303,7 +5358,8 @@ pub async fn store_printers_consume(view_model: Rc<RefCell<ViewModel>>) {
                             .collect::<Vec<_>>()
                     })
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (slots, printer_manager.pending_spool_consumption())
         };
 
         for pending in pending_consumption {
@@ -5337,6 +5393,25 @@ pub async fn store_printers_consume(view_model: Rc<RefCell<ViewModel>>) {
                 }
             } else {
                 error!("While updating consume data spool_id not found");
+            }
+        }
+        for (printer_id, spool_id, grams) in pending_spool_consumption {
+            let Some(mut spool_rec) = store.get_spool_by_id(&spool_id) else {
+                framework::debug!("TEMP: U1 {} spool {spool_id} not found; {:.3} g still pending", printer_id.as_str(), grams);
+                warn!("Cannot save U1 consumption: spool {spool_id} was not found");
+                continue;
+            };
+            spool_rec.consumed_since_add += grams;
+            spool_rec.consumed_since_weight += grams;
+            match store.update_spool(spool_rec, None).await {
+                Ok(_) => {
+                    framework::debug!("TEMP: U1 {} saved {:.3} g to spool {spool_id}", printer_id.as_str(), grams);
+                    view_model.borrow().printer_manager.borrow_mut().acknowledge_spool_consumption(&printer_id, &spool_id, grams);
+                }
+                Err(err) => {
+                    framework::debug!("TEMP: U1 {} could not save {:.3} g to spool {spool_id}: {err}", printer_id.as_str(), grams);
+                    error!("Error updating U1 consumption of spool {spool_id}: {err}");
+                }
             }
         }
         Timer::after_secs(1).await;

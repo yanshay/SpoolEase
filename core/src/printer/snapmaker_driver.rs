@@ -8,14 +8,15 @@ use alloc::{
 };
 use core::cell::RefCell;
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
-use framework::{info, prelude::Framework, term_error, utils::SpawnerHeapExt, warn};
-use serde_json::json;
+use framework::{debug, info, prelude::Framework, term_error, utils::SpawnerHeapExt, warn};
+use serde_json::{Value, json};
 
 use super::snapmaker_comm::snapmaker_u1_comm_task;
 use super::snapmaker_state::{U1Message, U1Runtime, snapmaker_u1_messages_task};
+use super::snapmaker_usage::{U1Usage, queue_debit};
 use super::{
     MaterialSlotSnapshot, PrintControlCommand, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterDriverKind, PrinterError, PrinterFilament,
-    PrinterId, PrinterObserver, PrinterResult, PrinterSnapshot, PrinterSnapshotState, PrinterSnapshotStateInner,
+    PrinterId, PrinterObserver, PrinterPersistentStateLoadError, PrinterResult, PrinterSnapshot, PrinterSnapshotState, PrinterSnapshotStateInner,
     SlotAssignMode, SlotGroupKind, SlotGroupSnapshot, SlotId, slot_in_snapshot_mut,
 };
 use crate::app_config::SnapmakerU1PrinterConfig;
@@ -84,6 +85,8 @@ impl SnapmakerU1PrinterDriver {
                 state: Rc::new(PrinterSnapshotStateInner::new(snapshot)),
                 observers: RefCell::new(Vec::new()),
                 restore_finished: Default::default(),
+                usage: Default::default(),
+                usage_display_dirty: Default::default(),
             }),
             config: config.clone(),
             printer_number,
@@ -188,6 +191,7 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
             material_slot_unassign_spool: true,
             print_status_read: true,
             print_control: true,
+            consumption_tracking: true,
             ..Default::default()
         }
     }
@@ -305,7 +309,13 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                 }
                 self.runtime.state.try_update(true, |snapshot| {
                     let slot = slot_in_snapshot_mut(snapshot, &slot_id).ok_or_else(|| PrinterError::SlotNotFound(slot_id.clone()))?;
-                    slot.assign_spool_with_consumption(spool.spool_rec.id.clone(), spool.spool_rec.consumed_since_weight);
+                    let mut usage = self.runtime.usage.borrow_mut();
+                    let record = &spool.spool_rec;
+                    let previous = slot.spool_id.clone();
+                    let grams = usage.loads[index].assign(slot, record.id.clone(), record.consumed_since_weight, &record.material_type, &record.material_subtype);
+                    queue_debit(&mut usage.pending_g, slot, grams);
+                    debug!("TEMP: U1 {} slot {} assignment {:?} -> {}; queued {:.3} g, slot total {:.3} g, PLA estimate {:.3} g",
+                        self.printer_number, index + 1, previous, record.id, grams, slot.consumed_since_load_g, slot.estimated_unconverted_g);
                     Ok(())
                 })?;
                 info!(
@@ -326,10 +336,9 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                     .map_err(|err| PrinterError::DriverError(format!("Failed to queue U1 slot reset: {err:?}")))?;
                 self.runtime.state.try_update(true, |snapshot| {
                     let slot = slot_in_snapshot_mut(snapshot, &slot_id).ok_or_else(|| PrinterError::SlotNotFound(slot_id.clone()))?;
-                    slot.clear_spool_id();
-                    slot.consumed_since_load_g = 0.0;
-                    slot.consumed_since_load_saved_g = 0.0;
-                    slot.consumed_since_weight_g = 0.0;
+                    debug!("TEMP: U1 {} slot {} manually cleared; dropping {:.3} g from slot display for {:?}",
+                        self.printer_number, index + 1, slot.consumed_since_load_g, slot.spool_id);
+                    self.runtime.usage.borrow_mut().loads[index].clear(slot);
                     Ok(())
                 })?;
                 info!("[{}] Snapmaker U1 slot {} reset queued", self.printer_number, index + 1);
@@ -339,7 +348,7 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                 let index = Self::slot_index(&slot_id)?;
                 self.runtime.state.try_update(true, |snapshot| {
                     let slot = slot_in_snapshot_mut(snapshot, &slot_id).ok_or_else(|| PrinterError::SlotNotFound(slot_id.clone()))?;
-                    slot.clear_spool_id();
+                    self.runtime.usage.borrow_mut().loads[index].unassign(slot);
                     Ok(())
                 })?;
                 info!("[{}] Snapmaker U1 slot {} spool ID cleared", self.printer_number, index + 1);
@@ -383,6 +392,28 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
 
     fn persistent_state_path(&self) -> Option<String> {
         Some(self.state_path())
+    }
+    fn load_private_state(&mut self, state: Option<Value>, _store: &Rc<crate::store::Store>) -> Result<(), PrinterPersistentStateLoadError> {
+        let usage = state.map(serde_json::from_value::<U1Usage>).transpose()
+            .map_err(|err| PrinterPersistentStateLoadError::Parse(format!("Failed to read U1 filament usage: {err}")))?;
+        *self.runtime.usage.borrow_mut() = usage.unwrap_or_default();
+        Ok(())
+    }
+    fn prepare_private_state_store(&mut self) -> Result<Option<Value>, String> {
+        serde_json::to_value(&*self.runtime.usage.borrow()).map(Some).map_err(|err| err.to_string())
+    }
+    fn pending_spool_consumption(&self) -> Vec<(String, f32)> {
+        self.runtime.usage.borrow().pending_g.iter().map(|(id, grams)| (id.clone(), *grams)).collect()
+    }
+    fn acknowledge_spool_consumption(&mut self, spool_id: &str, grams: f32) {
+        let mut usage = self.runtime.usage.borrow_mut();
+        if let Some(pending) = usage.pending_g.get_mut(spool_id) {
+            *pending -= grams;
+            if *pending <= 0.0 {
+                usage.pending_g.remove(spool_id);
+            }
+            self.runtime.state.mark_dirty();
+        }
     }
     fn persistent_state_restore_finished(&mut self) {
         self.runtime.restore_finished.signal(());

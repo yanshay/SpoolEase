@@ -1,5 +1,6 @@
 use super::snapmaker_driver::{U1Channel, U1CommandChannel};
 use super::snapmaker_rfid::RfidLoad;
+use super::snapmaker_usage::{EXTRUDERS, U1Usage, print_rate, queue_debit};
 use super::{
     MaterialSlotPresenceChange, MaterialSlotPresenceChangeKind, PrintState, PrinterChange, PrinterEvent, PrinterEventKind, PrinterFilament,
     PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotState, U1LoadRfid,
@@ -11,15 +12,17 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
+use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
-use framework::info;
+use embassy_time::{Duration, Ticker};
+use framework::{debug, info};
 use serde_json::{Map, Value, json};
 
 pub(super) enum U1Message {
     Reset,
-    Initial(Value),
-    Update(Value),
+    Initial(Value, Option<f64>),
+    Update(Value, Option<f64>),
     Metadata(Value),
 }
 
@@ -29,6 +32,8 @@ pub(super) struct U1Runtime {
     pub state: PrinterSnapshotState,
     pub observers: RefCell<Vec<Weak<RefCell<dyn PrinterObserver>>>>,
     pub restore_finished: Signal<NoopRawMutex, ()>,
+    pub usage: RefCell<U1Usage>,
+    pub usage_display_dirty: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -83,6 +88,7 @@ impl U1Runtime {
         &self,
         data: &Value,
         initial: bool,
+        motion: Option<(usize, f64)>,
         armed: &mut [bool; 4],
         previous_actions: &mut [Option<alloc::string::String>; 4],
         previous_operations: &mut [Option<alloc::string::String>; 4],
@@ -96,6 +102,7 @@ impl U1Runtime {
         let mut changes = Vec::new();
         let mut rfid_invalidations = Vec::new();
         let mut rfid_events = Vec::new();
+        let mut usage = self.usage.borrow_mut();
         if let Some(group) = snapshot.slot_groups.first_mut() {
             for (index, slot) in group.slots.iter_mut().enumerate() {
                 let key = format!("extruder{index}");
@@ -180,31 +187,31 @@ impl U1Runtime {
                         if let Some(sensor) = sensor {
                             new.toolhead = sensor;
                         }
+                    } else if !inlet && sensor == Some(false) && !loading_in_progress(action) {
+                        new.toolhead = false;
                     }
                     new.loaded = new.feeder || new.toolhead;
                     let is_loaded = new.loaded;
                     if initial_slot {
                         armed[index] = !is_loaded && !loading_in_progress(action);
-                        if !inlet && sensor == Some(false) && slot.spool_id.is_some() {
-                            info!(
-                                "[{}] Snapmaker U1 slot {} is empty after connection; clearing spool {}",
-                                self.number,
-                                index + 1,
-                                slot.spool_id.as_deref().unwrap_or_default()
-                            );
-                            slot.clear_spool_id();
-                            slot.consumed_since_load_g = 0.0;
-                            slot.consumed_since_load_saved_g = 0.0;
-                            slot.consumed_since_weight_g = 0.0;
+                        if !inlet && sensor == Some(false) {
+                            if slot.spool_id.is_some() || slot.consumed_since_load_g > 0.0 {
+                                debug!("TEMP: U1 {} slot {} empty on reconnect; clearing {:.3} g for {:?}", self.number, index + 1, slot.consumed_since_load_g, slot.spool_id);
+                                info!(
+                                    "[{}] Snapmaker U1 slot {} is empty after connection; clearing spool {:?} and slot usage",
+                                    self.number,
+                                    index + 1,
+                                    slot.spool_id.as_deref()
+                                );
+                            }
+                            usage.loads[index].clear(slot);
                         }
                     } else {
                         if was_loaded && !is_loaded {
+                            debug!("TEMP: U1 {} slot {} unloaded; clearing {:.3} g for {:?}", self.number, index + 1, slot.consumed_since_load_g, slot.spool_id);
                             let spool_id = slot.spool_id.clone();
                             info!("[{}] Snapmaker U1 slot {} filament removed, spool {:?}", self.number, index + 1, spool_id);
-                            slot.clear_spool_id();
-                            slot.consumed_since_load_g = 0.0;
-                            slot.consumed_since_load_saved_g = 0.0;
-                            slot.consumed_since_weight_g = 0.0;
+                            usage.loads[index].clear(slot);
                             changes.push(MaterialSlotPresenceChange {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Removed,
@@ -250,8 +257,8 @@ impl U1Runtime {
                 if sensor.is_some() && inlet.is_some() {
                     slot.state = match (sensor, tool, inlet, action) {
                         (Some(true), Some("ACTIVATE"), _, _) => SlotState::Loaded,
-                        (Some(true), Some("PARKED"), _, _) => SlotState::InTool,
-                        (Some(true), _, _, _) => SlotState::Unknown,
+                        // Filament is still in the toolhead even if its dock status is unknown.
+                        (Some(true), _, _, _) => SlotState::InTool,
                         (Some(false), _, Some(false), _) => SlotState::Empty,
                         (Some(false), _, Some(true), Some("preload_finish")) => SlotState::Ready,
                         (Some(false), _, Some(true), Some("preload_prepare" | "preload_feeding")) => SlotState::Reading,
@@ -357,17 +364,45 @@ impl U1Runtime {
             }
         }
         let slots_changed = snapshot.slot_groups != previous_snapshot.slot_groups;
+        let mut usage_changed = false;
+        if let Some((head, e)) = motion
+            && reconciled[head]
+            && let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(head))
+        {
+            let loaded = tracked[head];
+            let has_filament = data
+                .get(format!("filament_motion_sensor e{head}_filament"))
+                .and_then(|sensor| sensor.get("filament_detected"))
+                .and_then(Value::as_bool)
+                .unwrap_or(loaded.toolhead);
+            let load = &mut usage.loads[head];
+            let old_peak = load.peak_mm;
+            if old_peak.is_none() {
+                debug!("TEMP: U1 {} T{head} starts from E={e:.3} mm", self.number);
+            }
+            let mm = load.observe(e, has_filament && !initial);
+            if mm > 0.0 {
+                let grams = load.count(slot, mm, print_rate(data, head));
+                queue_debit(&mut usage.pending_g, slot, grams);
+                self.usage_display_dirty.set(true);
+            }
+            usage_changed = old_peak != usage.loads[head].peak_mm;
+        }
+        drop(usage);
         if initial || snapshot != previous_snapshot {
-            self.state.replace(snapshot.clone(), slots_changed);
+            self.state.replace(snapshot, slots_changed || usage_changed);
             // Print/progress/activity-only changes are visible through polling
             // (for example the web app) and do not need to rebuild slot UI.
             if slots_changed || initial {
+                self.usage_display_dirty.set(false);
                 let change = if initial { PrinterChange::All } else { PrinterChange::Slots };
                 self.notify(PrinterEventKind::SnapshotChanged {
                     change,
                     snapshot: Box::new(self.snapshot()),
                 });
             }
+        } else if usage_changed {
+            self.state.mark_dirty();
         }
         for event in rfid_invalidations {
             self.notify(event);
@@ -379,6 +414,26 @@ impl U1Runtime {
             self.notify(event);
         }
     }
+}
+
+/// Read only new motion in this message, never a cached value from the previous head.
+fn live_sample(
+    data: &Value, fresh_e: Option<f64>, fresh_velocity: Option<f64>, switched: bool, initial: bool,
+) -> Option<(usize, f64)> {
+    let head = data.pointer("/toolhead/extruder")?.as_str()?;
+    let index = EXTRUDERS.iter().position(|name| *name == head)?;
+    let moving = fresh_velocity.is_some_and(|v| v.is_finite() && v != 0.0);
+    let zero_origin = (initial || switched)
+        && data.pointer("/toolhead/position/3").and_then(Value::as_f64) == Some(0.0)
+        && fresh_e == Some(0.0);
+    if switched && !zero_origin {
+        return None;
+    }
+    let e = fresh_e.or_else(|| {
+        // Velocity alone confirms a zero crossing, not a cached nonzero E from the prior head.
+        (moving && data.pointer("/motion_report/live_position/3").and_then(Value::as_f64) == Some(0.0)).then_some(0.0)
+    })?;
+    (e.is_finite() && (e != 0.0 || moving || zero_origin)).then_some((index, e))
 }
 
 fn loading_in_progress(action: Option<&str>) -> bool {
@@ -487,8 +542,8 @@ fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad
 pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: Rc<U1Channel>, commands: Rc<U1CommandChannel>) {
     runtime.restore_finished.wait().await;
     let mut current = Value::Object(Map::new());
-    let mut pending = Value::Object(Map::new());
     let mut initialized = false;
+    let mut last_eventtime = None;
     let mut armed = [false; 4];
     let mut previous_actions = [None, None, None, None];
     let mut previous_operations = [None, None, None, None];
@@ -499,13 +554,44 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
     let mut connect_tags_pending = [false; 4];
     let mut connect_tag_generations = [0; 4];
     let mut requested_metadata = None;
+    let mut display_tick = Ticker::every(Duration::from_secs(3));
+    let mut waiting_for_switch_sample = false;
     loop {
-        match channel.receive().await {
+        let message = match select(channel.receive(), display_tick.next()).await {
+            Either::First(message) => message,
+            Either::Second(()) => {
+                if runtime.usage_display_dirty.replace(false) {
+                    let snapshot = runtime.snapshot();
+                    if let Some(group) = snapshot.slot_groups.first() {
+                        let usage = runtime.usage.borrow();
+                        for (head, (slot, load)) in group.slots.iter().zip(&usage.loads).enumerate() {
+                            if let Some((source, rate)) = load.last_conversion {
+                                debug!("TEMP: U1 {} T{head} usage {:.3} g (PLA estimate {:.3} g), spool {:?}, latest conversion {source} at {:.3} g/m",
+                                    runtime.number, slot.consumed_since_load_g, slot.estimated_unconverted_g, slot.spool_id, rate * 1000.0);
+                            }
+                        }
+                    }
+                    runtime.notify(PrinterEventKind::SnapshotChanged {
+                        change: PrinterChange::Slots,
+                        snapshot: Box::new(snapshot),
+                    });
+                }
+                continue;
+            }
+        };
+        match message {
             U1Message::Reset => {
+                if initialized {
+                    debug!("TEMP: U1 {} disconnected; discarding E baselines without discarding usage", runtime.number);
+                }
+                waiting_for_switch_sample = false;
                 runtime.set_connected(false);
                 current = Value::Object(Map::new());
-                pending = Value::Object(Map::new());
+                for load in &mut runtime.usage.borrow_mut().loads {
+                    load.peak_mm = None;
+                }
                 initialized = false;
+                last_eventtime = None;
                 requested_metadata = None;
                 connect_tags_pending.fill(false);
                 reconciled.fill(false);
@@ -513,12 +599,21 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     read.reset();
                 }
             }
-            U1Message::Initial(status) => {
+            U1Message::Initial(status, eventtime) => {
                 current = status;
-                merge(&mut current, core::mem::replace(&mut pending, Value::Object(Map::new())));
                 initialized = true;
+                last_eventtime = eventtime;
+                for load in &mut runtime.usage.borrow_mut().loads {
+                    load.peak_mm = None;
+                }
                 request_print_metadata(&mut current, &mut requested_metadata, &commands);
-                runtime.apply(&current, true, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                let motion = live_sample(
+                    &current,
+                    current.pointer("/motion_report/live_position/3").and_then(Value::as_f64),
+                    current.pointer("/motion_report/live_extruder_velocity").and_then(Value::as_f64),
+                    false, true,
+                );
+                runtime.apply(&current, true, motion, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                 runtime.set_connected(true);
                 connect_tags_pending.fill(true);
                 for (generation, read) in connect_tag_generations.iter_mut().zip(&rfid) {
@@ -526,14 +621,29 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                 }
                 reconcile_connect_tags(&runtime, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
             }
-            U1Message::Update(status) => {
+            U1Message::Update(status, eventtime) => {
                 if initialized {
+                    if eventtime.zip(last_eventtime).is_some_and(|(new, old)| new < old) {
+                        continue;
+                    }
+                    last_eventtime = eventtime.or(last_eventtime);
+                    let switched = status.pointer("/toolhead/extruder").is_some_and(|head| current.pointer("/toolhead/extruder") != Some(head));
+                    let fresh_e = status.pointer("/motion_report/live_position/3").and_then(Value::as_f64);
+                    let fresh_velocity = status.pointer("/motion_report/live_extruder_velocity").and_then(Value::as_f64);
+                    if switched {
+                        debug!("TEMP: U1 {} tool switch {:?} -> {:?}; reported live E={fresh_e:?}, velocity={fresh_velocity:?}",
+                            runtime.number, current.pointer("/toolhead/extruder").and_then(Value::as_str), status.pointer("/toolhead/extruder").and_then(Value::as_str));
+                        waiting_for_switch_sample = true;
+                    }
                     merge(&mut current, status);
                     request_print_metadata(&mut current, &mut requested_metadata, &commands);
-                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                    let motion = live_sample(&current, fresh_e, fresh_velocity, switched, false);
+                    if waiting_for_switch_sample && let Some((head, e)) = motion {
+                        debug!("TEMP: U1 {} T{head} first accepted E after switch: {e:.3} mm", runtime.number);
+                        waiting_for_switch_sample = false;
+                    }
+                    runtime.apply(&current, false, motion, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                     reconcile_connect_tags(&runtime, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
-                } else {
-                    merge(&mut pending, status);
                 }
             }
             U1Message::Metadata(metadata) => {
@@ -541,7 +651,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     if let Some(object) = current.as_object_mut() {
                         object.insert("u1_print_metadata".into(), metadata);
                     }
-                    runtime.apply(&current, false, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                    runtime.apply(&current, false, None, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                 }
             }
         }

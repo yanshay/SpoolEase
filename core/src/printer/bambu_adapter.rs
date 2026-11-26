@@ -496,6 +496,7 @@ impl BambuPrinterDriver {
             consumed_since_load_g: 0.0,
             consumed_since_load_saved_g: 0.0,
             consumed_since_weight_g: 0.0,
+            estimated_unconverted_g: 0.0,
             used_in_print: false,
             pressure_advance_value,
             pressure_advance_meta,

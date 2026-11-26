@@ -160,6 +160,18 @@ impl PrinterManager {
             .acknowledge_slot_consumption_saved(slot_id, consumed_since_load_saved_g)
     }
 
+    pub fn pending_spool_consumption(&self) -> Vec<(PrinterId, String, f32)> {
+        self.printers.iter().flat_map(|printer| {
+            printer.pending_spool_consumption().into_iter().map(|(spool_id, grams)| (printer.id().clone(), spool_id, grams))
+        }).collect()
+    }
+
+    pub fn acknowledge_spool_consumption(&mut self, printer_id: &PrinterId, spool_id: &str, grams: f32) {
+        if let Some(printer) = self.printers.iter_mut().find(|printer| printer.id() == printer_id) {
+            printer.acknowledge_spool_consumption(spool_id, grams);
+        }
+    }
+
     pub fn subscribe_at(&mut self, index: usize, observer: alloc::rc::Weak<RefCell<dyn PrinterObserver>>) -> PrinterResult<()> {
         self.printers
             .get_mut(index)
@@ -178,6 +190,17 @@ impl PrinterManager {
 
     pub fn persistent_state_path_at(&self, index: usize) -> Option<String> {
         self.printers.get(index).and_then(|printer| printer.persistent_state_path())
+    }
+
+    pub fn alternates_persistent_state_at(&self, index: usize) -> bool {
+        self.printers.get(index).is_some_and(|printer| printer.kind() == PrinterDriverKind::SnapmakerU1)
+    }
+
+    pub fn alternate_persistent_state_path(path: &str) -> String {
+        match path.strip_suffix(".jsn") {
+            Some(base) => format!("{base}.js2"),
+            None => format!("{path}.js2"),
+        }
     }
 
     pub fn persistent_state_restore_finished_at(&mut self, index: usize) {
@@ -240,6 +263,7 @@ impl PrinterManager {
         driver.adjust_loaded_snapshot(&mut state.generic);
         let snapshot_state = driver.snapshot_state();
         snapshot_state.replace_loaded_sanitized(state.generic);
+        snapshot_state.persisted_revision.set(state.revision);
         if removed_missing_spools {
             snapshot_state.mark_dirty();
         }
@@ -270,8 +294,18 @@ impl PrinterManager {
         }
 
         snapshot_state.begin_store();
+        let revision = if driver.kind() == PrinterDriverKind::SnapmakerU1 {
+            snapshot_state.persisted_revision.get() + 1
+        } else {
+            0
+        };
+        let path = if revision % 2 == 1 { Self::alternate_persistent_state_path(&path) } else { path };
+        if revision != 0 {
+            debug!("TEMP: U1 {} preparing state revision {revision} at {path}", driver.id().as_str());
+        }
         let state = PrinterStateFile {
             version: PRINTER_STATE_FILE_VERSION,
+            revision,
             printer_id: driver.id().clone(),
             driver_kind: driver.kind(),
             generic: snapshot_state.clone_snapshot(),
@@ -291,7 +325,12 @@ impl PrinterManager {
 
     pub fn persistent_state_store_succeeded_at(&mut self, index: usize) -> Result<(), String> {
         let driver = self.printers.get_mut(index).ok_or_else(|| format!("printer index {index}"))?;
-        driver.snapshot_state().store_succeeded();
+        let snapshot_state = driver.snapshot_state();
+        if driver.kind() == PrinterDriverKind::SnapmakerU1 {
+            snapshot_state.persisted_revision.set(snapshot_state.persisted_revision.get() + 1);
+            debug!("TEMP: U1 {} saved state revision {}", driver.id().as_str(), snapshot_state.persisted_revision.get());
+        }
+        snapshot_state.store_succeeded();
         driver.private_state_store_succeeded();
         Ok(())
     }

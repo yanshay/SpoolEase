@@ -29,7 +29,7 @@ use super::{
 };
 use crate::app_config::SnapmakerU1PrinterConfig;
 
-const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.subscribe","params":{"objects":{"filament_feed left":null,"filament_feed right":null,"filament_motion_sensor e0_filament":["filament_detected"],"filament_motion_sensor e1_filament":["filament_detected"],"filament_motion_sensor e2_filament":["filament_detected"],"filament_motion_sensor e3_filament":["filament_detected"],"filament_detect":["info","state"],"print_task_config":["filament_type","filament_sub_type","filament_vendor","filament_color_rgba","filament_color_multi"],"extruder":["state","pressure_advance"],"extruder1":["state","pressure_advance"],"extruder2":["state","pressure_advance"],"extruder3":["state","pressure_advance"],"print_stats":["state","filename","info"],"virtual_sdcard":["file_position"],"machine_state_manager":["action_code"]}}}"#;
+const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.subscribe","params":{"objects":{"filament_feed left":null,"filament_feed right":null,"filament_motion_sensor e0_filament":["filament_detected"],"filament_motion_sensor e1_filament":["filament_detected"],"filament_motion_sensor e2_filament":["filament_detected"],"filament_motion_sensor e3_filament":["filament_detected"],"filament_detect":["info","state"],"print_task_config":["filament_type","filament_sub_type","filament_vendor","filament_color_rgba","filament_color_multi","extruder_map_table"],"extruder":["state","pressure_advance"],"extruder1":["state","pressure_advance"],"extruder2":["state","pressure_advance"],"extruder3":["state","pressure_advance"],"print_stats":["state","filename","info"],"virtual_sdcard":["file_position"],"machine_state_manager":["action_code"],"toolhead":["extruder","position"],"motion_report":["live_position","live_extruder_velocity"]}}}"#;
 const IDENTITY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"machine.system_info"}"#;
 const MAX_FRAME: usize = 32768;
 
@@ -412,10 +412,21 @@ async fn process_message<S: Write>(
         }
         *deadline = Some(Instant::now() + Duration::from_secs(15));
     } else if message.get("id").and_then(Value::as_u64) == Some(2) && *verified {
-        let Some(status) = message.pointer("/result/status").filter(|v| v.is_object()) else {
+        if message.pointer("/result/status").is_none() {
             retry!("status subscription failed: {:?}", message.get("error"));
+        }
+        // The subscription response can come from cache. Start counting from a fresh snapshot.
+        let query = SUBSCRIBE.replace(r#""id":2,"method":"printer.objects.subscribe""#, r#""id":6,"method":"printer.objects.query""#);
+        if send_frame(socket, FrameType::Text(false), query.as_bytes()).await.is_err() {
+            retry!("failed to send fresh status query");
+        }
+        *deadline = Some(Instant::now() + Duration::from_secs(15));
+    } else if message.get("id").and_then(Value::as_u64) == Some(6) && *verified {
+        let Some(status) = message.pointer("/result/status").filter(|v| v.is_object()) else {
+            retry!("fresh status query failed: {:?}", message.get("error"));
         };
-        if channel.try_send(U1Message::Initial(status.clone())).is_err() {
+        let eventtime = message.pointer("/result/eventtime").and_then(Value::as_f64);
+        if channel.try_send(U1Message::Initial(status.clone(), eventtime)).is_err() {
             retry!("status processing queue full");
         }
         term_info!("[{}] Snapmaker U1 {:?}: status subscription confirmed", number, name);
@@ -429,6 +440,8 @@ async fn process_message<S: Write>(
                 "gcode_start_byte": metadata.get("gcode_start_byte"),
                 "gcode_end_byte": metadata.get("gcode_end_byte"),
                 "estimated_time": metadata.get("estimated_time"),
+                "filament_weight": metadata.get("filament_weight"),
+                "filament_used_mm": metadata.get("filament_used_mm"),
             });
             if channel.try_send(U1Message::Metadata(metadata)).is_err() {
                 retry!("status processing queue full");
@@ -452,9 +465,10 @@ async fn process_message<S: Write>(
         }
     } else if *verified {
         match message.get("method").and_then(Value::as_str) {
-            Some("notify_status_update") => {
+            Some("notify_status_update") if *initialized => {
                 if let Some(status) = message.pointer("/params/0").filter(|v| v.is_object()) {
-                    if channel.try_send(U1Message::Update(status.clone())).is_err() {
+                    let eventtime = message.pointer("/params/1").and_then(Value::as_f64);
+                    if channel.try_send(U1Message::Update(status.clone(), eventtime)).is_err() {
                         retry!("status processing queue full");
                     }
                 }

@@ -7,6 +7,7 @@ pub mod snapmaker_driver;
 mod snapmaker_comm;
 mod snapmaker_state;
 mod snapmaker_rfid;
+mod snapmaker_usage;
 
 use alloc::{
     boxed::Box,
@@ -167,9 +168,16 @@ pub struct MaterialSlotSnapshot {
     #[serde(default)]
     pub consumed_since_load_saved_g: f32,
     pub consumed_since_weight_g: f32,
+    // Estimate extruded grams using PLA density when the material is unknown.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub estimated_unconverted_g: f32,
     pub used_in_print: bool,
     pub pressure_advance_value: String,
     pub pressure_advance_meta: String,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 impl MaterialSlotSnapshot {
@@ -215,6 +223,7 @@ pub struct PrinterSnapshotStateInner {
     snapshot: RefCell<PrinterSnapshot>,
     dirty: Cell<bool>,
     pending_store_dirty: Cell<bool>,
+    pub(super) persisted_revision: Cell<u64>,
 }
 
 impl PrinterSnapshotStateInner {
@@ -223,6 +232,7 @@ impl PrinterSnapshotStateInner {
             snapshot: RefCell::new(snapshot),
             dirty: Cell::new(false),
             pending_store_dirty: Cell::new(false),
+            persisted_revision: Cell::new(0),
         }
     }
 
@@ -317,11 +327,17 @@ pub fn sanitize_loaded_snapshot(snapshot: &mut PrinterSnapshot) {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrinterStateFile {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "is_zero_revision")]
+    pub revision: u64,
     pub printer_id: PrinterId,
     pub driver_kind: PrinterDriverKind,
     pub generic: PrinterSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_private: Option<Value>,
+}
+
+fn is_zero_revision(revision: &u64) -> bool {
+    *revision == 0
 }
 
 pub const PRINTER_STATE_FILE_VERSION: u32 = 1;
@@ -512,6 +528,10 @@ pub trait PrinterDriver {
             Ok(())
         })
     }
+    fn pending_spool_consumption(&self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn acknowledge_spool_consumption(&mut self, _spool_id: &str, _grams: f32) {}
     fn query_driver_specific(&self, query: DriverSpecificQuery) -> PrinterResult<DriverSpecificQueryResult> {
         Err(PrinterError::UnsupportedCommand(format!("{query:?}")))
     }
