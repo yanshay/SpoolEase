@@ -29,8 +29,8 @@ component SpoolDisplayStep inherits Rectangle {
         HorizontalLayout {
             height: 56px;
             if AppState.spool-scale-state != SpoolScaleState.NotAvailable: MyButton {
-                enabled: AppState.spool-staging-state != SpoolStagingState.Empty && AppState.is-scale-usable-now();
-                text: "Quick Weight";
+                enabled: AppState.can-quick-weight();
+                text: "Quick Weigh";
                 clicked => {
                     AppBackend.set-spool-weight(spool-display.spool-record.id, AppState.spool-scale-weight, -1, false);
                 }
@@ -100,7 +100,7 @@ component OperationSelectionStep inherits Rectangle {
 
                 MyButton {
                     enabled: AppState.spool-staging-state != SpoolStagingState.Empty && AppState.is-scale-usable-now();
-                    text: "Advanced Weight";
+                    text: "Advanced Weigh";
                     clicked => {
                         AppState.prev-staging-operation-page = AppState.staging-operation-page;
                         AppState.staging-operation-page = StagingOperationsPage.UpdateWeight;

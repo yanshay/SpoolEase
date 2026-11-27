@@ -72,7 +72,7 @@ export component ControlPanelBase inherits HorizontalLayout {
         }
         spacing: AppConsts.trays-spacing;
         if AppState.spool-scale-state == SpoolScaleState.Loaded || AppState.spool-scale-state == SpoolScaleState.Disconnected || AppState.spool-scale-state == SpoolScaleState.Uncalibrated || AppState.spool-scale-state == SpoolScaleState.Connected: 
-           scale := Rectangle {
+           Rectangle {
             text-border-timer := Timer {
                 property <int> counter: 20;
                 property <length> text-border-width: 1px;
@@ -96,10 +96,55 @@ export component ControlPanelBase inherits HorizontalLayout {
             }
 
             height: 30px;
+            z: 1; // Give the extended touch area priority over the message row.
             border-color: black;
             border-width: text-border-timer.text-border-width;
             background: AppState.spool-scale-state == SpoolScaleState.Disconnected || AppState.spool-scale-state == SpoolScaleState.Uncalibrated ? orangered : AppState.spool-scale-state == SpoolScaleState.Connected ? lightgreen : AppState.spool-scale-state == SpoolScaleState.Loaded && !AppState.spool-scale-weight-stable ? yellow : lightskyblue;
-            Text {
+
+            if AppState.can-quick-weight(): Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+
+                MyButton {
+                    width: parent.width;
+                    height: parent.height;
+                    pushed: quick-weight-touch.pressed;
+                }
+
+                // Keep the scale's flash visible above the button background.
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    border-color: black;
+                    border-width: text-border-timer.text-border-width > 1px ? text-border-timer.text-border-width : 0px;
+                }
+
+                Image {
+                    source: @image-url("img/save-weight.svg");
+                    width: 24px;
+                    height: 24px;
+                    x: parent.width - 30px; // weight-text.x + weight-text.width + 10px;
+                }
+
+                // Extend the hit target without resizing the visible button or its row.
+                quick-weight-touch := TouchArea {
+                    property <length> vertical-padding: 10px;
+                    x: 0px;
+                    y: -vertical-padding;
+                    width: parent.width;
+                    height: parent.height + 2 * vertical-padding;
+                    clicked => {
+                        if AppState.can-quick-weight() {
+                            AppBackend.set-spool-weight(AppState.spool-staging-info.spool-record.id, AppState.spool-scale-weight, -1, false);
+                        }
+                    }
+                }
+            }
+
+            // The button and icon do not participate in centering this text.
+            weight-text := Text {
                 color: Utils.contrasting_color(parent.background);
                 font-size: 20px;
                 text: AppState.spool-scale-state == SpoolScaleState.Disconnected ? AppState.spool-scale-source-label() + "Scale Disconnected" : AppState.spool-scale-state == SpoolScaleState.Uncalibrated ? AppState.spool-scale-source-label() + "Scale Not Calibrated" : AppState.spool-scale-state == SpoolScaleState.Connected ? AppState.spool-scale-source-label() + "Scale Connected" : AppState.spool-scale-state == SpoolScaleState.Loaded ? AppState.spool-scale-source-weight-label() + weight-display() : "";

@@ -952,6 +952,12 @@ export global AppState {
         return self.spool-scale-state == SpoolScaleState.Connected || self.spool-scale-state == SpoolScaleState.Empty || self.spool-scale-state == SpoolScaleState.Loaded || self.spool-scale-state == SpoolScaleState.Disconnected;
     }
 
+    pure public function can-quick-weight() -> bool {
+        return self.spool-staging-state != SpoolStagingState.Empty
+            && self.spool-scale-state == SpoolScaleState.Loaded
+            && self.spool-scale-weight-stable;
+    }
+
     pure public function spool-scale-source-label() -> string {
         if !self.spool-scale-show-source {
             return "";
