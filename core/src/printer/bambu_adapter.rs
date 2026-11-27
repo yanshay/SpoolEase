@@ -250,6 +250,7 @@ impl BambuPrinterDriver {
     fn dispatch_driver_specific(printer: &mut BambuPrinter, command: DriverSpecificCommand) -> PrinterResult<()> {
         match command {
             DriverSpecificCommand::Bambu(BambuDriverCommand::AddPressureAdvance(command)) => Self::add_pressure_advance(printer, &command),
+            _ => Err(PrinterError::UnsupportedCommand("Command not supported by Bambu".into())),
         }
     }
 

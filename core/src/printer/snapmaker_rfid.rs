@@ -2,6 +2,39 @@
 extern crate alloc;
 
 use alloc::string::String;
+use serde_json::Value;
+
+pub(super) struct RfidSettingsApplied {
+    pub previous_k: Option<f64>,
+}
+
+impl RfidSettingsApplied {
+    // Inspect the delta before merging it: it can contain both the RFID settings and the reset K.
+    pub fn from_update(current: &Value, update: &Value, index: usize, extruder: &str) -> Option<Self> {
+        let new = update.get("print_task_config")?;
+        let old = &current["print_task_config"];
+        let was_official = old["filament_official"][index].as_bool();
+        let is_official = new["filament_official"][index].as_bool().or(was_official);
+        if is_official != Some(true) {
+            return None;
+        }
+
+        // Status updates contain whole arrays, so check whether this particular head changed.
+        let changed = [
+            "filament_sku",
+            "filament_vendor",
+            "filament_type",
+            "filament_sub_type",
+            "filament_color_rgba",
+            "filament_color_multi",
+        ]
+        .into_iter()
+        .any(|key| new[key].get(index).is_some_and(|value| value != &old[key][index]));
+        (was_official != Some(true) || changed).then(|| Self {
+            previous_k: current[extruder]["pressure_advance"].as_f64().filter(|k| k.is_finite() && *k >= 0.0),
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RfidLoad {
@@ -71,6 +104,74 @@ impl RfidLoad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rfid_write_captures_k_before_merge_even_if_reset_arrives_with_it() {
+        let current = json!({
+            "print_task_config": { "filament_official": [false, false] },
+            "extruder": { "pressure_advance": 0.031 },
+            "extruder1": { "pressure_advance": 0.0 },
+        });
+        let update = json!({
+            "print_task_config": { "filament_official": [false, true] },
+            "extruder1": { "pressure_advance": 0.02 },
+        });
+        let applied = RfidSettingsApplied::from_update(&current, &update, 1, "extruder1").unwrap();
+        assert_eq!(applied.previous_k, Some(0.0));
+        assert!(RfidSettingsApplied::from_update(&current, &update, 0, "extruder").is_none());
+    }
+
+    #[test]
+    fn official_to_official_change_only_fires_for_the_changed_head() {
+        let current = json!({
+            "print_task_config": {
+                "filament_official": [true, true],
+                "filament_sku": [100, 200],
+                "filament_color_rgba": ["AABBCCFF", "DDEEFFAA"],
+            },
+            "extruder1": { "pressure_advance": 0.027 },
+        });
+        let update = json!({
+            "print_task_config": {
+                "filament_sku": [100, 201],
+                "filament_color_rgba": ["AABBCCFF", "FFEEDDFF"],
+            },
+        });
+        assert!(RfidSettingsApplied::from_update(&current, &update, 0, "extruder").is_none());
+        let applied = RfidSettingsApplied::from_update(&current, &update, 1, "extruder1").unwrap();
+        assert_eq!(applied.previous_k, Some(0.027));
+    }
+
+    #[test]
+    fn edits_clears_and_unrelated_updates_do_not_trigger_correction() {
+        let current = json!({
+            "print_task_config": { "filament_official": [true], "filament_color_rgba": ["AABBCCFF"] },
+            "extruder": { "pressure_advance": 0.031 },
+        });
+        for update in [
+            json!({"print_task_config": {"filament_official": [false], "filament_color_rgba": ["DDEEFFAA"]}}),
+            json!({"print_task_config": {"filament_official": [false], "filament_type": ["NONE"]}}),
+            json!({"print_task_config": {"extruder_map_table": [0, 1, 2, 3]}}),
+            json!({"extruder": {"pressure_advance": 0.02}}),
+        ] {
+            assert!(RfidSettingsApplied::from_update(&current, &update, 0, "extruder").is_none());
+        }
+        let edited = json!({"print_task_config": {"filament_official": [false]}});
+        let update = json!({"print_task_config": {"filament_color_rgba": ["DDEEFFAA"]}});
+        assert!(RfidSettingsApplied::from_update(&edited, &update, 0, "extruder").is_none());
+    }
+
+    #[test]
+    fn applies_settings_without_guessing_at_missing_pre_reset_k() {
+        let current = json!({"print_task_config": {"filament_official": [false]}});
+        let update = json!({
+            "print_task_config": { "filament_official": [true] },
+            "extruder": { "pressure_advance": 0.02 },
+        });
+        let applied = RfidSettingsApplied::from_update(&current, &update, 0, "extruder").unwrap();
+        assert_eq!(applied.previous_k, None);
+    }
 
     #[test]
     fn retains_failed_attempt_and_clears_on_removal() {

@@ -15,16 +15,22 @@ use serde_json::{Value, json};
 
 use super::snapmaker_comm::snapmaker_u1_comm_task;
 use super::snapmaker_state::{U1Message, U1Runtime, snapmaker_u1_messages_task};
-use super::snapmaker_usage::{U1Usage, queue_debit};
+use super::snapmaker_usage::{EXTRUDERS, U1Usage, queue_debit};
 use super::{
-    MaterialSlotSnapshot, PrintControlCommand, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterDriverKind, PrinterError, PrinterFilament,
-    PrinterId, PrinterObserver, PrinterPersistentStateLoadError, PrinterResult, PrinterSnapshot, PrinterSnapshotState, PrinterSnapshotStateInner,
-    SlotAssignMode, SlotGroupKind, SlotGroupSnapshot, SlotId, slot_in_snapshot_mut,
+    DriverSpecificCommand, MaterialSlotSnapshot, PrintControlCommand, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterDriverKind, PrinterError,
+    PrinterFilament, PrinterId, PrinterObserver, PrinterPersistentStateLoadError, PrinterResult, PrinterSnapshot, PrinterSnapshotState,
+    PrinterSnapshotStateInner, SlotAssignMode, SlotGroupKind, SlotGroupSnapshot, SlotId, slot_in_snapshot_mut,
 };
 use crate::app_config::SnapmakerU1PrinterConfig;
+use crate::spool_record::SpoolRecord;
 
 pub(super) type U1Channel = Channel<NoopRawMutex, U1Message, 16>;
 pub(super) type U1CommandChannel = Channel<NoopRawMutex, Box<String>, 8>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SnapmakerU1DriverCommand {
+    RestoreSlotSettings { slot_id: SlotId, spool: Box<SpoolRecord>, previous_k: Option<f64> },
+}
 
 pub struct SnapmakerU1PrinterDriver {
     id: PrinterId,
@@ -112,7 +118,7 @@ impl SnapmakerU1PrinterDriver {
             .ok_or_else(|| PrinterError::SlotNotFound(slot_id.clone()))
     }
 
-    fn configuration(&self, index: usize, spool: &crate::spool_record::SpoolRecord) -> PrinterResult<Option<String>> {
+    fn configuration(&self, index: usize, spool: &SpoolRecord, previous_k: Option<f64>) -> PrinterResult<Option<String>> {
         for text in [&spool.brand, &spool.material_type, &spool.material_subtype] {
             if text.chars().any(|ch| matches!(ch, '"' | '#' | ';' | '*' | '\r' | '\n')) {
                 return Err(PrinterError::InvalidCommand(
@@ -162,7 +168,7 @@ impl SnapmakerU1PrinterDriver {
         if matches {
             return Ok(None);
         }
-        let script = format!(
+        let mut script = format!(
             "SET_PRINT_FILAMENT_CONFIG CONFIG_EXTRUDER={index} VENDOR=\"{}\" FILAMENT_TYPE=\"{}\" FILAMENT_SUBTYPE=\"{}\" COLOR_NUMS={} COLORS={} ALPHA={alpha} MULTI_MODE=0 FORCE=1",
             spool.brand,
             spool.material_type,
@@ -170,9 +176,23 @@ impl SnapmakerU1PrinterDriver {
             rgb.len(),
             rgb.join(",")
         );
+        if let Some(k) = previous_k {
+            use core::fmt::Write;
+            let _ = write!(script, "\nSET_PRESSURE_ADVANCE EXTRUDER={} ADVANCE={k}", EXTRUDERS[index]);
+        }
         Ok(Some(
             json!({"jsonrpc":"2.0", "id":3, "method":"printer.gcode.script", "params":{"script":script}}).to_string(),
         ))
+    }
+
+    fn queue_filament_configuration(&self, index: usize, spool: &SpoolRecord, previous_k: Option<f64>) -> PrinterResult<bool> {
+        let Some(command) = self.configuration(index, spool, previous_k)? else {
+            return Ok(false);
+        };
+        self.commands
+            .try_send(Box::new(command))
+            .map_err(|err| PrinterError::DriverError(format!("Failed to queue U1 configuration: {err:?}")))?;
+        Ok(true)
     }
 }
 
@@ -227,12 +247,9 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
             })?;
             return Ok(super::ReconnectSlotOutcome::SpoolAssigned);
         }
-        let Some(command) = self.configuration(index, &spool.spool_rec)? else {
+        if !self.queue_filament_configuration(index, &spool.spool_rec, None)? {
             return Ok(super::ReconnectSlotOutcome::Unchanged);
-        };
-        self.commands
-            .try_send(Box::new(command))
-            .map_err(|err| PrinterError::DriverError(format!("Failed to queue U1 configuration: {err:?}")))?;
+        }
         info!(
             "[{}] Snapmaker U1 slot {} updating material for existing spool {}",
             self.printer_number, index + 1, spool.spool_rec.id
@@ -273,10 +290,7 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                     return Err(PrinterError::PrinterUnavailable("Snapmaker U1 disconnected".into()));
                 }
                 if mode == SlotAssignMode::WritePrinterMaterial {
-                    if let Some(command) = self.configuration(index, &spool.spool_rec)? {
-                        self.commands
-                            .try_send(Box::new(command))
-                            .map_err(|err| PrinterError::DriverError(format!("Failed to queue U1 configuration: {err:?}")))?;
+                    if self.queue_filament_configuration(index, &spool.spool_rec, None)? {
                         info!(
                             "[{}] Snapmaker U1 slot {} configuring material for spool {}",
                             self.printer_number,
@@ -311,6 +325,22 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                     index + 1,
                     spool.spool_rec.id
                 );
+                Ok(())
+            }
+            PrinterCommand::DriverSpecific(DriverSpecificCommand::SnapmakerU1(
+                SnapmakerU1DriverCommand::RestoreSlotSettings { slot_id, spool, previous_k },
+            )) => {
+                let index = Self::slot_index(&slot_id)?;
+                let still_assigned = self.runtime.state.with_snapshot(|snapshot| {
+                    snapshot.connected && snapshot.slot_groups.first().and_then(|group| group.slots.get(index))
+                        .is_some_and(|slot| slot.spool_id.as_deref() == Some(spool.id.as_str()))
+                });
+                if still_assigned && self.queue_filament_configuration(index, &spool, previous_k)? {
+                    info!(
+                        "[{}] Snapmaker U1 slot {} restoring spool {} settings after RFID",
+                        self.printer_number, index + 1, spool.id
+                    );
+                }
                 Ok(())
             }
             PrinterCommand::ClearSlot { slot_id } => {

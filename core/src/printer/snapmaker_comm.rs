@@ -30,7 +30,7 @@ use super::{
 };
 use crate::app_config::SnapmakerU1PrinterConfig;
 
-const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.subscribe","params":{"objects":{"filament_feed left":null,"filament_feed right":null,"filament_motion_sensor e0_filament":["filament_detected"],"filament_motion_sensor e1_filament":["filament_detected"],"filament_motion_sensor e2_filament":["filament_detected"],"filament_motion_sensor e3_filament":["filament_detected"],"filament_detect":["info","state"],"print_task_config":["filament_type","filament_sub_type","filament_vendor","filament_color_rgba","filament_color_multi","extruder_map_table"],"extruder":["state","pressure_advance"],"extruder1":["state","pressure_advance"],"extruder2":["state","pressure_advance"],"extruder3":["state","pressure_advance"],"print_stats":["state","filename","info","total_duration","print_duration"],"virtual_sdcard":["file_position"],"machine_state_manager":["action_code"],"toolhead":["extruder","position"],"motion_report":["live_position","live_extruder_velocity"]}}}"#;
+const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.subscribe","params":{"objects":{"filament_feed left":null,"filament_feed right":null,"filament_motion_sensor e0_filament":["filament_detected"],"filament_motion_sensor e1_filament":["filament_detected"],"filament_motion_sensor e2_filament":["filament_detected"],"filament_motion_sensor e3_filament":["filament_detected"],"filament_detect":["info","state"],"print_task_config":["filament_type","filament_sub_type","filament_vendor","filament_color_rgba","filament_color_multi","filament_official","filament_sku","extruder_map_table"],"extruder":["state","pressure_advance"],"extruder1":["state","pressure_advance"],"extruder2":["state","pressure_advance"],"extruder3":["state","pressure_advance"],"print_stats":["state","filename","info","total_duration","print_duration"],"virtual_sdcard":["file_position"],"machine_state_manager":["action_code"],"toolhead":["extruder","position"],"motion_report":["live_position","live_extruder_velocity"]}}}"#;
 const IDENTITY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"machine.system_info"}"#;
 const MAX_FRAME: usize = 32768;
 
@@ -484,6 +484,10 @@ async fn process_message<S: Write>(
                 name,
                 message.get("error")
             );
+        }
+    } else if message.get("id").and_then(Value::as_u64) == Some(3) && *verified {
+        if let Some(err) = message.get("error") {
+            warn!("[{}] Snapmaker U1 {:?}: filament configuration failed: {:?}", number, name, err);
         }
     } else if message.get("id").and_then(Value::as_u64) == Some(5) && *verified {
         if let Some(err) = message.get("error") {

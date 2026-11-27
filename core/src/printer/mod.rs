@@ -469,9 +469,10 @@ pub enum ReconnectSlotOutcome {
     SpoolAssigned,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DriverSpecificCommand {
     Bambu(crate::bambu::driver_specific::BambuDriverCommand),
+    SnapmakerU1(snapmaker_driver::SnapmakerU1DriverCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -587,6 +588,7 @@ pub enum PrinterEventKind {
     MaterialSlotPresenceChanged { changes: Vec<MaterialSlotPresenceChange> },
     U1RfidInvalidated { slot_id: SlotId },
     U1RfidReadFinished { slot_id: SlotId, generation: u64, tag_id: Option<String> },
+    U1RfidSettingsApplied { slot_id: SlotId, spool_id: String, previous_k: Option<f64> },
     U1ReconnectSlot { slot_id: SlotId, generation: u64, tag_id: Option<String> },
 }
 

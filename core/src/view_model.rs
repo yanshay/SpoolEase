@@ -43,6 +43,7 @@ use crate::bambu::driver_specific::{
     BambuAddPressureAdvance, BambuDriverCommand, BambuDriverQuery, BambuDriverQueryResult, BambuPressureAdvanceEntry,
 };
 use crate::filament_staging::StagingOrigin;
+use crate::printer::snapmaker_driver::SnapmakerU1DriverCommand;
 use crate::printer::{
     self as printer_domain, DriverSpecificCommand, DriverSpecificQuery, DriverSpecificQueryResult, FilamentTemps, MaterialSlotPresenceChange,
     MaterialSlotPresenceChangeKind, PrintControlCommand, PrinterChange, PrinterCommand, PrinterEvent, PrinterEventKind, PrinterId,
@@ -4044,6 +4045,19 @@ impl ViewModel {
                 } else { false };
                 if matched {
                     let _ = self.dispatch_async_task(AppAsyncTaskRequest::ConfigureU1Rfid { printer_id, slot_id, generation });
+                }
+            }
+            PrinterEventKind::U1RfidSettingsApplied { slot_id, spool_id, previous_k } => {
+                if let Some(spool) = self.store.get_spool_by_id(&spool_id) {
+                    let result = self.printer_manager.borrow_mut().dispatch_by_id(
+                        &printer_id,
+                        PrinterCommand::DriverSpecific(DriverSpecificCommand::SnapmakerU1(
+                            SnapmakerU1DriverCommand::RestoreSlotSettings { slot_id, spool: Box::new(spool), previous_k },
+                        )),
+                    );
+                    if let Err(err) = result {
+                        warn!("Snapmaker U1 could not restore spool {spool_id} settings after RFID: {err:?}");
+                    }
                 }
             }
             PrinterEventKind::U1ReconnectSlot { slot_id, generation, tag_id } => {

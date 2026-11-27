@@ -1,5 +1,5 @@
 use super::snapmaker_driver::{U1Channel, U1CommandChannel};
-use super::snapmaker_rfid::RfidLoad;
+use super::snapmaker_rfid::{RfidLoad, RfidSettingsApplied};
 use super::snapmaker_usage::{EXTRUDERS, LoadIdentity, PrintConversion, U1Session, U1Usage, print_rate, queue_debit};
 use super::{
     MaterialSlotPresenceChange, MaterialSlotPresenceChangeKind, PrintState, PrinterChange, PrinterEvent, PrinterEventKind, PrinterFilament,
@@ -875,6 +875,12 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                         continue;
                     }
                     last_eventtime = eventtime.or(last_eventtime);
+                    let rfid_settings: [_; 4] = core::array::from_fn(|index| {
+                        if connect_tags_pending[index] {
+                            return None;
+                        }
+                        RfidSettingsApplied::from_update(&current, &status, index, EXTRUDERS[index])
+                    });
                     let switched = status.pointer("/toolhead/extruder").is_some_and(|head| current.pointer("/toolhead/extruder") != Some(head));
                     let fresh_e = status.pointer("/motion_report/live_position/3").and_then(Value::as_f64);
                     let fresh_velocity = status.pointer("/motion_report/live_extruder_velocity").and_then(Value::as_f64);
@@ -894,6 +900,21 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     }
                     runtime.apply(&current, false, motion, eventtime, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                     reconcile_connect_tags(&runtime, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
+                    for (index, applied) in rfid_settings.into_iter().enumerate() {
+                        let Some(applied) = applied else { continue };
+                        // Look up the assignment after applying presence changes from this update.
+                        let event = runtime.state.with_snapshot(|snapshot| {
+                            let slot = snapshot.slot_groups.first()?.slots.get(index)?;
+                            Some(PrinterEventKind::U1RfidSettingsApplied {
+                                slot_id: slot.id.clone(),
+                                spool_id: slot.spool_id.clone()?,
+                                previous_k: applied.previous_k,
+                            })
+                        });
+                        if let Some(event) = event {
+                            runtime.notify(event);
+                        }
+                    }
                 }
             }
             U1Message::Metadata(metadata) => {
