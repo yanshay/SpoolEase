@@ -17,8 +17,8 @@ use super::snapmaker_comm::snapmaker_u1_comm_task;
 use super::snapmaker_state::{U1Message, U1Runtime, snapmaker_u1_messages_task};
 use super::snapmaker_usage::{EXTRUDERS, U1Usage, queue_debit};
 use super::{
-    MaterialSlotSnapshot, PrintControlCommand, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterDriverKind, PrinterError,
-    PrinterFilament, PrinterId, PrinterObserver, PrinterPersistentStateLoadError, PrinterResult, PrinterSnapshot, PrinterSnapshotState,
+    MaterialSlotSnapshot, PrintControlCommand, PrinterCapabilities, PrinterCommand, PrinterDisplayLayout, PrinterDriver, PrinterDriverKind,
+    PrinterError, PrinterFilament, PrinterId, PrinterObserver, PrinterPersistentStateLoadError, PrinterResult, PrinterSnapshot, PrinterSnapshotState,
     PrinterSnapshotStateInner, SlotAssignMode, SlotConfigurationOutcome, SlotGroupKind, SlotGroupSnapshot, SlotId, SlotLoadToken, slot_in_snapshot_mut,
 };
 use crate::app_config::{AppConfig, SnapmakerU1PrinterConfig};
@@ -72,6 +72,7 @@ impl SnapmakerU1PrinterDriver {
             name,
             connected: false,
             num_extruders: 4,
+            display_layout: PrinterDisplayLayout::OneLineSlots,
             slot_groups_known: true,
             slot_groups: vec![SlotGroupSnapshot {
                 id: "snapmaker_u1:slots".into(),
@@ -427,5 +428,6 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
     fn adjust_loaded_snapshot(&self, snapshot: &mut PrinterSnapshot) {
         snapshot.connected = false;
         snapshot.name = self.display_name();
+        snapshot.display_layout = PrinterDisplayLayout::OneLineSlots;
     }
 }

@@ -80,6 +80,7 @@ pub enum PrinterDisplayLayout {
     #[default]
     Standard,
     BambuToolchanger { main_group_id: String, slot_count: usize },
+    OneLineSlots,
 }
 
 // This snapshot is persisted; changes to serialized fields require a backwards-compatibility decision.

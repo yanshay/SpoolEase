@@ -12,9 +12,24 @@ import {
 } from "app.slint";
 import { MyButton, MyText } from "framework/widgets.slint";
 
-export enum TrayDisplayMode { Normal, Compact }
+export enum TrayDisplayMode { Normal, Compact, Fill }
 
 global Helper {
+    out property <length> standard-tray-width: (FrameworkState.display-width - 4 * AppConsts.trays-spacing) / 5;
+    out property <length> group-header-height: 50px;
+    out property <length> circle-side-margin: 4px;
+    out property <length> tray-top-padding: 5px;
+    out property <length> tray-bottom-padding: 7px;
+    out property <length> tag-pill-top: 2px;
+    out property <length> tag-pill-side-inset: 15px;
+    out property <length> tray-content-spacing: 4px;
+    out property <length> material-height: 18px;
+    out property <length> k-value-height: 20px;
+    out property <length> detail-lines-height: material-height + k-value-height + 2 * tray-content-spacing;
+    out property <length> details-height: tray-top-padding + tray-bottom-padding + detail-lines-height;
+    out property <length> standard-circle-diameter: standard-tray-width - 2 * circle-side-margin;
+    out property <length> standard-tray-height: standard-circle-diameter + details-height;
+
     public function activate-slot(slot: UiSlot) {
         if AppState.control-state == ControlState.TraySelect {
             AppBackend.set-staging-to-slot(slot.id);
@@ -152,6 +167,7 @@ component CircleStripes inherits Rectangle {
     in property <bool> circle-spoolstate-loaded;
     in property <bool> circle-show-checkerboard-bg: false;
     in property <bool> display-circle-color: false;
+    in property <bool> scale-checkerboard: false;
 
     width: diameter;
     height: diameter;
@@ -162,7 +178,7 @@ component CircleStripes inherits Rectangle {
     property <length> stripe-width: root.width / color-count;
 
     if display-circle-color && circle-show-checkerboard-bg: Image {
-        image-fit: preserve;
+        image-fit: root.scale-checkerboard ? fill : preserve;
         horizontal-alignment: left;
         vertical-alignment: top;
         width: parent.width;
@@ -233,6 +249,7 @@ component Spool inherits Rectangle {
     in-out property <UiSlot> slot;
     in property <bool> is-in-primary-group;
     in property <TrayDisplayMode> display-mode: TrayDisplayMode.Normal;
+    in property <int> slot-number;
 
     property <bool> has-known-color: slot.filament.state != UiFilamentState.Unknown && (!is-in-primary-group || slot.state != UiSlotState.Empty);
     property <bool> has-spool-id: slot.spool-id != "";
@@ -256,7 +273,7 @@ component Spool inherits Rectangle {
     background: has-known-color ? transparent : AppConsts.no-color;
 
     if has-known-color && outer-color-has-alpha: Image {
-        image-fit: preserve;
+        image-fit: root.display-mode == TrayDisplayMode.Fill ? fill : preserve;
         horizontal-alignment: left;
         vertical-alignment: top;
         width: parent.width;
@@ -274,13 +291,25 @@ component Spool inherits Rectangle {
         }
     }
 
-    VerticalLayout {
-        property <length> circle-diameter: self.width - 8px;
+    content := VerticalLayout {
+        // The allotted tray size drives the circle, not the other way around.
+        x: 0px;
+        y: root.display-mode == TrayDisplayMode.Fill ? 2px : 0px;
+        width: parent.width;
+        height: parent.height;
+        property <length> width-limit: self.width - 2 * Helper.circle-side-margin;
+        property <length> circle-diameter: Math.max(0px, root.display-mode == TrayDisplayMode.Compact
+            ? width-limit : Math.min(width-limit, self.height - Helper.details-height));
+        // The pill overlaps the circle, so only the part above it adds to the block height.
+        property <length> pill-overhang: root.slot.tagged ? Helper.tray-top-padding - Helper.tag-pill-top : 0px;
+        property <length> extra-circle-gap: root.display-mode == TrayDisplayMode.Fill ? Helper.tray-content-spacing : 0px;
+        property <length> outer-gap: (self.height - circle-diameter - Helper.detail-lines-height - pill-overhang - extra-circle-gap) / 2;
         init => {
             if AppState.circle-checkerboard-diameter == 0 {
-                let d = round(circle-diameter / 1px);
-                let offset-x = round(self.padding-left / 1px);
-                let offset-y = round(self.padding-top / 1px);
+                // Keep one reference texture; Fill scales it to its circle size.
+                let d = round(Helper.standard-circle-diameter / 1px);
+                let offset-x = round(Helper.circle-side-margin / 1px);
+                let offset-y = round(Helper.tray-top-padding / 1px);
                 if d > 0 {
                     AppState.circle-checkerboard-diameter = d;
                     AppState.circle-checkerboard-offset-x = offset-x;
@@ -291,9 +320,9 @@ component Spool inherits Rectangle {
         }
         padding-left: (self.width - circle-diameter) / 2;
         padding-right: self.padding-left;
-        padding-top: 5px;
-        padding-bottom: self.padding-top + 2px;
-        spacing: 4px;
+        padding-top: root.display-mode == TrayDisplayMode.Compact ? Helper.tray-top-padding : outer-gap + pill-overhang;
+        padding-bottom: root.display-mode == TrayDisplayMode.Compact ? Helper.tray-bottom-padding : outer-gap;
+        spacing: Helper.tray-content-spacing;
         property <length> circle-border-width: area.pressed ? 4px : 2px;
 
         CircleStripes {
@@ -307,20 +336,28 @@ component Spool inherits Rectangle {
             circle-weight-display: circle-weight-display;
             circle-spoolstate-loaded: circle-spool-state-loaded;
             circle-show-checkerboard-bg: circle-show-checkerboard-bg;
+            scale-checkerboard: root.display-mode == TrayDisplayMode.Fill;
         }
 
-        if root.display-mode == TrayDisplayMode.Normal: material := Text {
-            height: 18px;
+        // This zero-height item adds one extra layout gap below the circle.
+        if root.display-mode == TrayDisplayMode.Fill: Rectangle {
+            height: 0px;
+        }
+
+        if root.display-mode != TrayDisplayMode.Compact: material := Text {
+            height: Helper.material-height;
             horizontal-alignment: center;
             font-size: 20px;
+            overflow: root.display-mode == TrayDisplayMode.Fill ? elide : clip;
             text: has-known-color ? slot.filament.material : "??";
             color: has-known-color ? Utils.contrasting_color(root.outer-display-color[0]) : Utils.contrasting_color(root.background);
         }
 
-        if root.display-mode == TrayDisplayMode.Normal: k-value := Text {
-            height: 20px;
+        if root.display-mode != TrayDisplayMode.Compact: k-value := Text {
+            height: Helper.k-value-height;
             horizontal-alignment: center;
             font-size: 20px;
+            overflow: root.display-mode == TrayDisplayMode.Fill ? elide : clip;
             text: has-known-color && slot.k != "" ? "K " + slot.k : "";
             color: has-known-color ? Utils.contrasting_color(root.outer-display-color[0]) : Utils.contrasting_color(root.background);
         }
@@ -350,17 +387,44 @@ component Spool inherits Rectangle {
     }
 
     if slot.tagged: tag := Rectangle {
-        x: 15px;
-        y: 2px;
-        width: parent.width - 2 * self.x;
+        x: root.display-mode == TrayDisplayMode.Fill ? (parent.width - self.width) / 2 : Helper.tag-pill-side-inset;
+        y: content.y + Helper.tag-pill-top + content.padding-top - Helper.tray-top-padding
+            - (root.display-mode == TrayDisplayMode.Fill ? 2px : 0px);
+        width: root.display-mode == TrayDisplayMode.Fill
+            ? Math.max(0px, Math.min(parent.width - 8px, Helper.standard-tray-width - 2 * Helper.tag-pill-side-inset))
+            : parent.width - 2 * Helper.tag-pill-side-inset;
         height: 30px;
         background: lightgreen.darker(0.1);
         border-radius: 15px;
         border-color: darkgreen.darker(0.5);
         border-width: 1px;
         MyText {
+            width: root.display-mode == TrayDisplayMode.Fill ? Math.min(parent.width, self.preferred-width) : self.preferred-width;
+            horizontal-alignment: center;
+            overflow: root.display-mode == TrayDisplayMode.Fill ? elide : clip;
             text: slot.spool-id;
             color: black;
+        }
+    }
+
+    if root.display-mode == TrayDisplayMode.Fill: Rectangle {
+        x: 3px;
+        y: self.x;
+        width: 22px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: #D5D7DA;
+        border-color: #8D9196;
+        border-width: 1px;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 18px;
+            font-weight: 700;
+            text: "\{root.slot-number}";
+            color: #30343A;
         }
     }
 
@@ -374,9 +438,9 @@ component Spool inherits Rectangle {
     }
 
     area := TouchArea {
-        y: root.display-mode == TrayDisplayMode.Compact ? 20px : parent.y + 20px;
+        y: root.display-mode == TrayDisplayMode.Fill ? 0px : root.display-mode == TrayDisplayMode.Compact ? 20px : parent.y + 20px;
         width: parent.width;
-        height: parent.height - 20px;
+        height: parent.height - (root.display-mode == TrayDisplayMode.Fill ? 0px : 20px);
         clicked => {
             root.clicked();
         }
@@ -399,7 +463,8 @@ component SlotCard inherits Rectangle {
             clicked => {
                 root.clicked();
             }
-            width: (FrameworkState.display-width - 4 * AppConsts.trays-spacing) / 5;
+            width: Helper.standard-tray-width;
+            height: Helper.standard-tray-height;
         }
     }
 }
@@ -415,7 +480,7 @@ component SlotGroupPanel inherits VerticalLayout {
     spacing: AppConsts.trays-spacing;
 
     title := HorizontalLayout {
-        height: 50px;
+        height: Helper.group-header-height;
         spacing: 2px;
 
         Rectangle {
@@ -498,6 +563,34 @@ export component StandardSlotGroups inherits HorizontalLayout {
                 AppState.displayed-external-slot-group = Math.mod(AppState.displayed-external-slot-group + 1, AppState.external-slot-groups.length);
             }
         }
+    }
+}
+
+export component OneLineSlotGroup inherits Rectangle {
+    property <[UiSlot]> slots: AppState.primary-slot-groups.length == 1 ? AppState.primary-slot-groups[0].slots : [];
+    property <length> slot-step: (self.width + AppConsts.trays-spacing) / Math.max(1, slots.length);
+
+    // Reserve the same space as a populated Standard row, without showing its header.
+    height: Helper.group-header-height + AppConsts.trays-spacing + Helper.standard-tray-height;
+
+    if AppState.slot-groups-loading: MyText {
+        width: parent.width;
+        height: parent.height;
+        text: "Fetching printer information...";
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    for slot[index] in AppState.slot-groups-loading ? [] : slots: Spool {
+        x: index * root.slot-step;
+        y: 0px;
+        width: Math.max(0px, root.slot-step - AppConsts.trays-spacing);
+        height: parent.height;
+        display-mode: TrayDisplayMode.Fill;
+        slot-number: index + 1;
+        is-in-primary-group: true;
+        slot: slot;
+        clicked => { Helper.activate-slot(slot); }
     }
 }
 

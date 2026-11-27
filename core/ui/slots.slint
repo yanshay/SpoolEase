@@ -1,16 +1,22 @@
 import { FrameworkState } from "framework/framework.slint";
 import { AppConsts, AppState, UiPrinterDisplayLayout } from "app.slint";
-import { BambuToolchangerSlotGroups, StandardSlotGroups } from "trays.slint";
+import { BambuToolchangerSlotGroups, OneLineSlotGroup, StandardSlotGroups } from "trays.slint";
 
 export component Slots inherits HorizontalLayout {
     out property <length> slot-width: (FrameworkState.display-width - 4 * AppConsts.trays-spacing) / 5;
     width: FrameworkState.display-width;
     spacing: AppConsts.trays-spacing;
 
-    if AppState.printer-display-layout == UiPrinterDisplayLayout.Standard: StandardSlotGroups {
+    property <bool> use-one-line-slots: AppState.printer-display-layout == UiPrinterDisplayLayout.OneLineSlots
+        && AppState.primary-slot-groups.length <= 1 && AppState.external-slot-groups.length == 0;
+
+    if AppState.printer-display-layout != UiPrinterDisplayLayout.BambuToolchanger && !use-one-line-slots: StandardSlotGroups {
         width: parent.width;
     }
     if AppState.printer-display-layout == UiPrinterDisplayLayout.BambuToolchanger: BambuToolchangerSlotGroups {
+        width: parent.width;
+    }
+    if use-one-line-slots: OneLineSlotGroup {
         width: parent.width;
     }
 }

@@ -1588,6 +1588,7 @@ impl ViewModel {
         let ui_app_state = ui.global::<crate::app::AppState>();
         let (layout, main_group_id, slot_count) = match &snapshot.display_layout {
             printer_domain::PrinterDisplayLayout::Standard => (crate::app::UiPrinterDisplayLayout::Standard, "", 0),
+            printer_domain::PrinterDisplayLayout::OneLineSlots => (crate::app::UiPrinterDisplayLayout::OneLineSlots, "", 0),
             printer_domain::PrinterDisplayLayout::BambuToolchanger { main_group_id, slot_count } => (
                 crate::app::UiPrinterDisplayLayout::BambuToolchanger,
                 main_group_id.as_str(),
