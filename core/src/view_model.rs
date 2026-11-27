@@ -3489,6 +3489,9 @@ impl ViewModel {
                     nozzle_min_c: Some(filament_info.nozzle_temp_low as u32),
                     nozzle_max_c: Some(filament_info.nozzle_temp_high as u32),
                 };
+                if reconnect {
+                    view_model.borrow().printer_manager.borrow_mut().prepare_reconnect_assignment(&printer_id, &slot_id, &spool_id);
+                }
                 view_model.borrow().printer_manager.borrow_mut().dispatch_by_id(
                     &printer_id,
                     PrinterCommand::AssignMaterialToSlot {
@@ -3742,35 +3745,14 @@ impl ViewModel {
             (load.tag_id.clone(), load.reconnect)
         };
         let identified_spool = tag_id.as_deref().and_then(|tag| view_model.borrow().store.get_spool_id_by_tag_id(tag));
-        if let Some(spool_id) = identified_spool {
+        if let Some(spool_id) = identified_spool.as_ref() {
             info!("Snapmaker U1 slot {} RFID matched spool {}", slot_id.as_str(), spool_id);
-            Self::configure_slot_with_spool_async(view_model, printer_id, slot_id, spool_id, false, Some(generation), reconnect).await;
-        } else if reconnect {
-            let assigned_spool = {
-                let vm = view_model.borrow();
-                vm.printer_snapshot_by_id(&printer_id)
-                    .and_then(|(_, snapshot)| {
-                        snapshot.slot_groups.iter().flat_map(|group| &group.slots)
-                            .find(|slot| slot.id == slot_id)
-                            .and_then(|slot| slot.spool_id.clone())
-                    })
-                    .and_then(|id| vm.store.get_spool_by_id(&id))
-            };
-            if let Some(spool) = assigned_spool {
-                let result = view_model.borrow().printer_manager.borrow_mut()
-                    .reconcile_unidentified_slot_on_connect_by_id(&printer_id, slot_id, &spool);
-                match result {
-                    Ok(true) => {
-                        if view_model.borrow().ui_selected_printer_id.as_ref() == Some(&printer_id) {
-                            view_model.borrow().update_slot_groups_from_selected_printer();
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(err) => error!("Failed to reconcile unidentified Snapmaker U1 slot: {err:?}"),
-                }
-            }
-        } else if let Some(tag_id) = tag_id {
+            Self::configure_slot_with_spool_async(view_model.clone(), printer_id.clone(), slot_id.clone(), spool_id.clone(), false, Some(generation), reconnect).await;
+        } else if !reconnect && let Some(tag_id) = tag_id {
             info!("Snapmaker U1 slot {} RFID {} has no linked spool", slot_id.as_str(), tag_id);
+        }
+        if reconnect {
+            view_model.borrow().printer_manager.borrow_mut().finish_slot_reconciliation(&printer_id, &slot_id, generation, identified_spool.as_deref());
         }
     }
 
@@ -4065,6 +4047,7 @@ impl ViewModel {
                 }
             }
             PrinterEventKind::U1ReconnectSlot { slot_id, generation, tag_id } => {
+                let expected_spool = tag_id.as_deref().and_then(|tag| self.store.get_spool_id_by_tag_id(tag));
                 self.u1_rfid_loads.borrow_mut().insert((printer_id.clone(), slot_id.clone()), PendingU1Rfid {
                     generation,
                     tag_id,
@@ -4073,7 +4056,12 @@ impl ViewModel {
                     handled: false,
                     reconnect: true,
                 });
-                let _ = self.dispatch_async_task(AppAsyncTaskRequest::ConfigureU1Rfid { printer_id, slot_id, generation });
+                if let Err(err) = self.dispatch_async_task(AppAsyncTaskRequest::ConfigureU1Rfid {
+                    printer_id: printer_id.clone(), slot_id: slot_id.clone(), generation,
+                }) {
+                    error!("Unable to queue U1 reconnect RFID reconciliation: {err}");
+                    self.printer_manager.borrow_mut().finish_slot_reconciliation(&printer_id, &slot_id, generation, expected_spool.as_deref());
+                }
             }
         }
     }

@@ -134,17 +134,16 @@ impl PrinterManager {
             .reconcile_slot_on_connect(slot_id, spool, temps)
     }
 
-    pub fn reconcile_unidentified_slot_on_connect_by_id(
-        &mut self,
-        printer_id: &PrinterId,
-        slot_id: SlotId,
-        spool: &crate::spool_record::SpoolRecord,
-    ) -> PrinterResult<bool> {
-        self.printers
-            .iter_mut()
-            .find(|printer| printer.id() == printer_id)
-            .ok_or_else(|| PrinterError::PrinterUnavailable(format!("printer id {}", printer_id.as_str())))?
-            .reconcile_unidentified_slot_on_connect(slot_id, spool)
+    pub fn finish_slot_reconciliation(&mut self, printer_id: &PrinterId, slot_id: &SlotId, generation: u64, expected_spool: Option<&str>) {
+        if let Some(printer) = self.printers.iter_mut().find(|printer| printer.id() == printer_id) {
+            printer.finish_slot_reconciliation(slot_id, generation, expected_spool);
+        }
+    }
+
+    pub fn prepare_reconnect_assignment(&mut self, printer_id: &PrinterId, slot_id: &SlotId, spool_id: &str) {
+        if let Some(printer) = self.printers.iter_mut().find(|printer| printer.id() == printer_id) {
+            printer.prepare_reconnect_assignment(slot_id, spool_id);
+        }
     }
 
     pub fn acknowledge_slot_consumption_saved_by_id(

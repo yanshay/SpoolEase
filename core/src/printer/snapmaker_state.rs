@@ -1,6 +1,6 @@
 use super::snapmaker_driver::{U1Channel, U1CommandChannel};
 use super::snapmaker_rfid::RfidLoad;
-use super::snapmaker_usage::{EXTRUDERS, U1Usage, print_rate, queue_debit};
+use super::snapmaker_usage::{EXTRUDERS, LoadIdentity, PrintConversion, U1Session, U1Usage, print_rate, queue_debit};
 use super::{
     MaterialSlotPresenceChange, MaterialSlotPresenceChangeKind, PrintState, PrinterChange, PrinterEvent, PrinterEventKind, PrinterFilament,
     PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotState, U1LoadRfid,
@@ -21,7 +21,8 @@ use serde_json::{Map, Value, json};
 
 pub(super) enum U1Message {
     Reset,
-    Initial(Value, Option<f64>),
+    KlipperReset,
+    Initial(Value, Option<f64>, Option<U1Session>),
     Update(Value, Option<f64>),
     Metadata(Value),
 }
@@ -34,6 +35,45 @@ pub(super) struct U1Runtime {
     pub restore_finished: Signal<NoopRawMutex, ()>,
     pub usage: RefCell<U1Usage>,
     pub usage_display_dirty: Cell<bool>,
+    pub recovery: RefCell<[RecoverySlot; 4]>,
+}
+
+#[derive(Default)]
+pub(super) struct RecoverySlot {
+    generation: u64,
+    waiting: bool,
+    decide: bool,
+    tag: Option<String>,
+    original_load: Option<LoadIdentity>,
+    first_sample: Option<MotionSample>,
+    later_peak: Option<MotionSample>,
+    skip: Option<&'static str>,
+    had_history: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MotionSample {
+    e: f64,
+    eventtime: Option<f64>,
+    has_filament: bool,
+}
+
+impl RecoverySlot {
+    fn clear_samples(&mut self) {
+        self.first_sample = None;
+        self.later_peak = None;
+    }
+
+    fn record_sample(&mut self, sample: MotionSample) {
+        if self.first_sample.is_none() {
+            self.first_sample = Some(sample);
+        } else if self.later_peak.is_none_or(|old| {
+            (sample.has_filament && !old.has_filament)
+                || (sample.has_filament == old.has_filament && sample.e > old.e)
+        }) {
+            self.later_peak = Some(sample);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -53,6 +93,42 @@ fn card_uid(info: Option<&Value>) -> Option<String> {
 }
 
 impl U1Runtime {
+    pub(super) fn prepare_reconnect_assignment(&self, index: usize, spool_id: &str) {
+        let mut recovery = self.recovery.borrow_mut();
+        let gap = &mut recovery[index];
+        if !gap.waiting || gap.original_load.as_ref().is_some_and(|old| old.identifies_spool(spool_id, gap.tag.as_deref())) {
+            return;
+        }
+        // Automatic reconciliation must not hand an unverified load's usage to the new spool.
+        self.state.update(true, |snapshot| {
+            if let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(index)) {
+                self.usage.borrow_mut().loads[index].clear(slot);
+            }
+        });
+        gap.skip = gap.skip.or(Some("RFID assignment did not identify the old load"));
+        self.usage_display_dirty.set(true);
+    }
+
+    pub(super) fn finish_reconciliation(&self, index: usize, generation: u64, expected_spool: Option<&str>) {
+        let gap = &mut self.recovery.borrow_mut()[index];
+        if gap.decide && gap.waiting && gap.generation == generation {
+            let mut mismatched = false;
+            self.state.update(false, |snapshot| {
+                let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(index)) else { return };
+                if expected_spool.is_some_and(|expected| slot.spool_id.as_deref().is_some_and(|id| id != expected)) {
+                    self.usage.borrow_mut().loads[index].clear(slot);
+                    mismatched = true;
+                }
+            });
+            if mismatched {
+                gap.skip = Some("RFID assignment did not match");
+                self.state.mark_dirty();
+                self.usage_display_dirty.set(true);
+            }
+            gap.waiting = false;
+        }
+    }
+
     pub(super) fn snapshot(&self) -> super::PrinterSnapshot {
         self.state.clone_snapshot()
     }
@@ -89,6 +165,7 @@ impl U1Runtime {
         data: &Value,
         initial: bool,
         motion: Option<(usize, f64)>,
+        eventtime: Option<f64>,
         armed: &mut [bool; 4],
         previous_actions: &mut [Option<alloc::string::String>; 4],
         previous_operations: &mut [Option<alloc::string::String>; 4],
@@ -103,6 +180,7 @@ impl U1Runtime {
         let mut rfid_invalidations = Vec::new();
         let mut rfid_events = Vec::new();
         let mut usage = self.usage.borrow_mut();
+        let mut recovery = self.recovery.borrow_mut();
         if let Some(group) = snapshot.slot_groups.first_mut() {
             for (index, slot) in group.slots.iter_mut().enumerate() {
                 let key = format!("extruder{index}");
@@ -121,6 +199,13 @@ impl U1Runtime {
                 let (invalidated, finished) = read.update(initial, inlet, detector_state, info_changed, card_uid(detector_info));
                 rfid_info[index] = detector_info.cloned();
                 if invalidated {
+                    let gap = &mut recovery[index];
+                    gap.tag = None;
+                    if gap.decide {
+                        gap.waiting = false;
+                        gap.clear_samples();
+                        gap.skip = Some("load changed during reconciliation");
+                    }
                     rfid_invalidations.push(PrinterEventKind::U1RfidInvalidated { slot_id: slot.id.clone() });
                 }
                 if finished {
@@ -205,6 +290,7 @@ impl U1Runtime {
                                 );
                             }
                             usage.loads[index].clear(slot);
+                            recovery[index].skip = Some("slot empty");
                         }
                     } else {
                         if was_loaded && !is_loaded {
@@ -212,6 +298,9 @@ impl U1Runtime {
                             let spool_id = slot.spool_id.clone();
                             info!("[{}] Snapmaker U1 slot {} filament removed, spool {:?}", self.number, index + 1, spool_id);
                             usage.loads[index].clear(slot);
+                            recovery[index].clear_samples();
+                            recovery[index].tag = None;
+                            recovery[index].skip = Some("load removed");
                             changes.push(MaterialSlotPresenceChange {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Removed,
@@ -365,29 +454,107 @@ impl U1Runtime {
         }
         let slots_changed = snapshot.slot_groups != previous_snapshot.slot_groups;
         let mut usage_changed = false;
-        if let Some((head, e)) = motion
-            && reconciled[head]
-            && let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(head))
-        {
-            let loaded = tracked[head];
+        if let Some((head, e)) = motion {
             let has_filament = data
                 .get(format!("filament_motion_sensor e{head}_filament"))
                 .and_then(|sensor| sensor.get("filament_detected"))
                 .and_then(Value::as_bool)
-                .unwrap_or(loaded.toolhead);
-            let load = &mut usage.loads[head];
-            let old_peak = load.peak_mm;
-            if old_peak.is_none() {
-                debug!("TEMP: U1 {} T{head} starts from E={e:.3} mm", self.number);
-            }
-            let mm = load.observe(e, has_filament && !initial);
-            if mm > 0.0 {
-                let grams = load.count(slot, mm, print_rate(data, head));
-                queue_debit(&mut usage.pending_g, slot, grams);
-                self.usage_display_dirty.set(true);
-            }
-            usage_changed = old_peak != usage.loads[head].peak_mm;
+                .unwrap_or(tracked[head].toolhead);
+            recovery[head].record_sample(MotionSample { e, eventtime, has_filament });
         }
+        let status_time = eventtime;
+        let U1Usage { loads, pending_g, .. } = &mut *usage;
+        for (head, gap) in recovery.iter_mut().enumerate() {
+            if gap.waiting || !reconciled[head] {
+                continue;
+            }
+            let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(head)) else { continue };
+            let loaded = tracked[head];
+            let load = &mut loads[head];
+            let tag = if rfid[head].complete { rfid[head].tag_id.clone() } else { gap.tag.clone() };
+            let identity = LoadIdentity::new(slot, tag);
+            let deciding = gap.decide;
+            let anchor = load.peak_mm.zip(load.peak_time);
+            let mut accepted = false;
+            let mut gap_rate = None;
+            let mut observed = false;
+            let mut decision_log = None;
+            let mut counted_mm = 0.0;
+            let mut skipped_peak = false;
+            for MotionSample { e, eventtime, has_filament } in [gap.first_sample.take(), gap.later_peak.take()].into_iter().flatten() {
+                observed = true;
+                let old_peak = load.peak_mm;
+                let mut baseline_only = false;
+                if gap.decide {
+                    let elapsed = eventtime.zip(load.peak_time).map(|(new, old)| new - old);
+                    let reason = gap.skip
+                        .or_else(|| (!has_filament && !loaded.loaded).then_some("slot empty"))
+                        .or_else(|| (!gap.original_load.as_ref().is_some_and(|old| old.same_load(&identity))).then_some("load not matched"))
+                        .or_else(|| match (old_peak, elapsed) {
+                            (Some(old), Some(seconds)) if seconds.is_finite() && seconds > 0.0 => {
+                                if e < old - 100.0 { Some("backward limit") }
+                                else if e - old > 13.0 * seconds { Some("forward limit") }
+                                else if !has_filament && e > old { Some("filament not in toolhead") }
+                                else { None }
+                            }
+                            _ => Some("no comparable saved reading"),
+                        });
+                    accepted = reason.is_none();
+                    if gap.had_history {
+                        decision_log = Some((reason.unwrap_or("matched printer and load"), old_peak, e, elapsed));
+                    }
+                    if accepted {
+                        gap_rate = status_time.and_then(|time| load.print_conversion.as_ref()?.rate_for_gap(data, head, time));
+                    } else {
+                        load.peak_mm = None;
+                        load.peak_time = None;
+                        baseline_only = true;
+                    }
+                    gap.decide = false;
+                    gap.original_load = None;
+                    usage_changed = true;
+                } else if deciding {
+                    // The buffered peak must not bypass the plausibility check on the gap.
+                    baseline_only = !accepted || !anchor.zip(eventtime).is_some_and(|((old, old_time), time)| {
+                        time > old_time && e - old <= 13.0 * (time - old_time)
+                    });
+                    skipped_peak = accepted && baseline_only;
+                }
+                if old_peak.is_none() {
+                    debug!("TEMP: U1 {} T{head} starts from E={e:.3} mm", self.number);
+                }
+                let before = load.peak_mm;
+                let rate = if deciding { gap_rate } else { print_rate(data, head) };
+                let mm = load.observe(e, !baseline_only && has_filament && (!initial || accepted));
+                if load.peak_mm != before {
+                    load.peak_time = eventtime;
+                    load.print_conversion = eventtime.filter(|_| motion == Some((head, e)))
+                        .and_then(|time| PrintConversion::new(data, head, time));
+                }
+                usage_changed |= old_peak != load.peak_mm;
+                if mm > 0.0 {
+                    counted_mm += mm;
+                    let grams = load.count(slot, mm, rate);
+                    queue_debit(pending_g, slot, grams);
+                    self.usage_display_dirty.set(true);
+                }
+            }
+            if let Some((reason, old_peak, e, elapsed)) = decision_log {
+                let extra = if skipped_peak { "; buffered peak skipped (forward limit or missing time)" } else { "" };
+                debug!("TEMP: U1 {} T{head} reconnect: {reason} (old E={old_peak:?}, first E={e:.3}, elapsed={elapsed:?}); counted {counted_mm:.3} mm{extra}",
+                    self.number);
+            }
+            if observed {
+                if loaded.loaded && slot.state != SlotState::Empty {
+                    load.identity = Some(identity);
+                } else {
+                    usage_changed |= load.identity.take().is_some() || load.peak_time.is_some();
+                    load.peak_time = None;
+                    load.print_conversion = None;
+                }
+            }
+        }
+        drop(recovery);
         drop(usage);
         if initial || snapshot != previous_snapshot {
             self.state.replace(snapshot, slots_changed || usage_changed);
@@ -515,6 +682,10 @@ fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad
         }
         if read.generation != generations[index] {
             pending[index] = false;
+            let gap = &mut runtime.recovery.borrow_mut()[index];
+            gap.waiting = false;
+            gap.clear_samples();
+            gap.skip = Some("load changed during reconciliation");
             continue;
         }
         let key = format!("extruder{index}");
@@ -525,6 +696,7 @@ fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad
             .and_then(|v| v.get("filament_detected")).and_then(Value::as_bool);
         if inlet == Some(false) && sensor == Some(false) {
             pending[index] = false;
+            runtime.recovery.borrow_mut()[index].waiting = false;
             continue;
         }
         let detector = current.get("filament_detect");
@@ -532,6 +704,33 @@ fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad
         let ready = state.is_none() || state == Some(0);
         if (inlet == Some(true) || sensor == Some(true)) && ready {
             let tag_id = card_uid(detector.and_then(|v| v.get("info")).and_then(|v| v.get(index)));
+            {
+                let mut recovery = runtime.recovery.borrow_mut();
+                let gap = &mut recovery[index];
+                gap.tag = tag_id.clone();
+                let mut usage = runtime.usage.borrow_mut();
+                let load = &mut usage.loads[index];
+                let mut replaced = None;
+                runtime.state.update(false, |snapshot| {
+                    if let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(index)) {
+                        if let Some(old) = gap.original_load.as_ref() {
+                            if old.different_tag(tag_id.as_deref()) {
+                                replaced = Some("RFID changed");
+                            } else if old.different_unidentified_material(&LoadIdentity::new(slot, tag_id.clone())) {
+                                replaced = Some("unidentified load settings changed");
+                            }
+                        }
+                        if replaced.is_some() {
+                            load.clear(slot);
+                        }
+                    }
+                });
+                if replaced.is_some() {
+                    gap.skip = replaced;
+                    runtime.state.mark_dirty();
+                    runtime.usage_display_dirty.set(true);
+                }
+            }
             pending[index] = false;
             let slot_id = super::SlotId::new(format!("snapmaker_u1:{index}"));
             runtime.notify(PrinterEventKind::U1ReconnectSlot { slot_id, generation: read.generation, tag_id });
@@ -560,6 +759,9 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
         let message = match select(channel.receive(), display_tick.next()).await {
             Either::First(message) => message,
             Either::Second(()) => {
+                if initialized && runtime.recovery.borrow().iter().any(|gap| !gap.waiting && gap.first_sample.is_some()) {
+                    runtime.apply(&current, false, None, last_eventtime, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                }
                 if runtime.usage_display_dirty.replace(false) {
                     let snapshot = runtime.snapshot();
                     if let Some(group) = snapshot.slot_groups.first() {
@@ -580,16 +782,19 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
             }
         };
         match message {
-            U1Message::Reset => {
+            reset @ (U1Message::Reset | U1Message::KlipperReset) => {
                 if initialized {
-                    debug!("TEMP: U1 {} disconnected; discarding E baselines without discarding usage", runtime.number);
+                    debug!("TEMP: U1 {} disconnected; preserving saved usage", runtime.number);
                 }
                 waiting_for_switch_sample = false;
                 runtime.set_connected(false);
                 current = Value::Object(Map::new());
-                for load in &mut runtime.usage.borrow_mut().loads {
-                    load.peak_mm = None;
+                if matches!(reset, U1Message::KlipperReset) {
+                    debug!("TEMP: U1 {} observed Klipper restart/disconnect; invalidating saved session", runtime.number);
+                    runtime.usage.borrow_mut().session = None;
+                    runtime.state.mark_dirty();
                 }
+                *runtime.recovery.borrow_mut() = Default::default();
                 initialized = false;
                 last_eventtime = None;
                 requested_metadata = None;
@@ -599,12 +804,35 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     read.reset();
                 }
             }
-            U1Message::Initial(status, eventtime) => {
+            U1Message::Initial(status, eventtime, session) => {
                 current = status;
                 initialized = true;
                 last_eventtime = eventtime;
-                for load in &mut runtime.usage.borrow_mut().loads {
-                    load.peak_mm = None;
+                {
+                    let mut usage = runtime.usage.borrow_mut();
+                    let skip = match usage.session.zip(session) {
+                        Some((old, new)) => old.discontinuity(new),
+                        None => Some("printer session unavailable"),
+                    };
+                    usage.session = session;
+                    *runtime.recovery.borrow_mut() = core::array::from_fn(|head| {
+                        let load = &mut usage.loads[head];
+                        let had_history = load.peak_mm.is_some();
+                        if skip.is_some() {
+                            load.peak_mm = None;
+                            load.peak_time = None;
+                        }
+                        RecoverySlot {
+                            generation: rfid[head].generation,
+                            waiting: true,
+                            decide: true,
+                            original_load: load.identity.clone(),
+                            had_history,
+                            skip,
+                            ..Default::default()
+                        }
+                    });
+                    runtime.state.mark_dirty();
                 }
                 request_print_metadata(&mut current, &mut requested_metadata, &commands);
                 let motion = live_sample(
@@ -613,7 +841,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     current.pointer("/motion_report/live_extruder_velocity").and_then(Value::as_f64),
                     false, true,
                 );
-                runtime.apply(&current, true, motion, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                runtime.apply(&current, true, motion, eventtime, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                 runtime.set_connected(true);
                 connect_tags_pending.fill(true);
                 for (generation, read) in connect_tag_generations.iter_mut().zip(&rfid) {
@@ -642,7 +870,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                         debug!("TEMP: U1 {} T{head} first accepted E after switch: {e:.3} mm", runtime.number);
                         waiting_for_switch_sample = false;
                     }
-                    runtime.apply(&current, false, motion, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                    runtime.apply(&current, false, motion, eventtime, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                     reconcile_connect_tags(&runtime, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
                 }
             }
@@ -651,7 +879,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     if let Some(object) = current.as_object_mut() {
                         object.insert("u1_print_metadata".into(), metadata);
                     }
-                    runtime.apply(&current, false, None, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                    runtime.apply(&current, false, None, None, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                 }
             }
         }

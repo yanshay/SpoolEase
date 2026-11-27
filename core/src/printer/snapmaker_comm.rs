@@ -26,10 +26,11 @@ use serde_json::Value;
 use super::{
     snapmaker_driver::{U1Channel, U1CommandChannel},
     snapmaker_state::U1Message,
+    snapmaker_usage::U1Session,
 };
 use crate::app_config::SnapmakerU1PrinterConfig;
 
-const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.subscribe","params":{"objects":{"filament_feed left":null,"filament_feed right":null,"filament_motion_sensor e0_filament":["filament_detected"],"filament_motion_sensor e1_filament":["filament_detected"],"filament_motion_sensor e2_filament":["filament_detected"],"filament_motion_sensor e3_filament":["filament_detected"],"filament_detect":["info","state"],"print_task_config":["filament_type","filament_sub_type","filament_vendor","filament_color_rgba","filament_color_multi","extruder_map_table"],"extruder":["state","pressure_advance"],"extruder1":["state","pressure_advance"],"extruder2":["state","pressure_advance"],"extruder3":["state","pressure_advance"],"print_stats":["state","filename","info"],"virtual_sdcard":["file_position"],"machine_state_manager":["action_code"],"toolhead":["extruder","position"],"motion_report":["live_position","live_extruder_velocity"]}}}"#;
+const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.subscribe","params":{"objects":{"filament_feed left":null,"filament_feed right":null,"filament_motion_sensor e0_filament":["filament_detected"],"filament_motion_sensor e1_filament":["filament_detected"],"filament_motion_sensor e2_filament":["filament_detected"],"filament_motion_sensor e3_filament":["filament_detected"],"filament_detect":["info","state"],"print_task_config":["filament_type","filament_sub_type","filament_vendor","filament_color_rgba","filament_color_multi","extruder_map_table"],"extruder":["state","pressure_advance"],"extruder1":["state","pressure_advance"],"extruder2":["state","pressure_advance"],"extruder3":["state","pressure_advance"],"print_stats":["state","filename","info","total_duration","print_duration"],"virtual_sdcard":["file_position"],"machine_state_manager":["action_code"],"toolhead":["extruder","position"],"motion_report":["live_position","live_extruder_velocity"]}}}"#;
 const IDENTITY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"machine.system_info"}"#;
 const MAX_FRAME: usize = 32768;
 
@@ -227,6 +228,7 @@ async fn run_session<S: Read + Write>(
     let mut fragments = Vec::new();
     let mut verified = false;
     let mut initialized = false;
+    let mut session_info = (None, None);
     let mut request_deadline = Some(Instant::now() + Duration::from_secs(15));
     let mut next_ping = Instant::now() + Duration::from_secs(10);
     let mut ping: Option<([u8; 4], Instant)> = None;
@@ -319,6 +321,7 @@ async fn run_session<S: Read + Write>(
                             channel,
                             &mut verified,
                             &mut initialized,
+                            &mut session_info,
                             &mut request_deadline,
                         )
                         .await
@@ -343,8 +346,9 @@ async fn run_session<S: Read + Write>(
                             retry_log,
                             channel,
                             &mut verified,
-                            &mut initialized,
-                            &mut request_deadline,
+                                &mut initialized,
+                                &mut session_info,
+                                &mut request_deadline,
                         )
                         .await
                         {
@@ -371,6 +375,7 @@ async fn process_message<S: Write>(
     channel: &U1Channel,
     verified: &mut bool,
     initialized: &mut bool,
+    session_info: &mut (Option<f64>, Option<u64>),
     deadline: &mut Option<Instant>,
 ) -> Option<Outcome> {
     macro_rules! retry {
@@ -415,8 +420,26 @@ async fn process_message<S: Write>(
         if message.pointer("/result/status").is_none() {
             retry!("status subscription failed: {:?}", message.get("error"));
         }
-        // The subscription response can come from cache. Start counting from a fresh snapshot.
-        let query = SUBSCRIBE.replace(r#""id":2,"method":"printer.objects.subscribe""#, r#""id":6,"method":"printer.objects.query""#);
+        *session_info = (None, None);
+        if send_frame(socket, FrameType::Text(false), br#"{"jsonrpc":"2.0","id":7,"method":"machine.proc_stats"}"#).await.is_err() {
+            retry!("failed to query host uptime");
+        }
+        *deadline = Some(Instant::now() + Duration::from_secs(15));
+    } else if message.get("id").and_then(Value::as_u64) == Some(7) && *verified {
+        session_info.0 = message.pointer("/result/moonraker_stats").and_then(Value::as_array)
+            .and_then(|samples| samples.last()).and_then(|sample| sample.get("time")).and_then(Value::as_f64)
+            .zip(message.pointer("/result/system_uptime").and_then(Value::as_f64))
+            .map(|(time, uptime)| time - uptime).filter(|boot| boot.is_finite());
+        if send_frame(socket, FrameType::Text(false), br#"{"jsonrpc":"2.0","id":8,"method":"printer.info"}"#).await.is_err() {
+            retry!("failed to query Klipper process ID");
+        }
+        *deadline = Some(Instant::now() + Duration::from_secs(15));
+    } else if message.get("id").and_then(Value::as_u64) == Some(8) && *verified {
+        session_info.1 = message.pointer("/result/process_id").and_then(Value::as_u64);
+        // Query the motion clock only in the fresh snapshot, not the subscription.
+        let query = SUBSCRIBE
+            .replace(r#""id":2,"method":"printer.objects.subscribe""#, r#""id":6,"method":"printer.objects.query""#)
+            .replace(r#""toolhead":["extruder","position"]"#, r#""toolhead":["extruder","position","estimated_print_time"]"#);
         if send_frame(socket, FrameType::Text(false), query.as_bytes()).await.is_err() {
             retry!("failed to send fresh status query");
         }
@@ -426,7 +449,11 @@ async fn process_message<S: Write>(
             retry!("fresh status query failed: {:?}", message.get("error"));
         };
         let eventtime = message.pointer("/result/eventtime").and_then(Value::as_f64);
-        if channel.try_send(U1Message::Initial(status.clone(), eventtime)).is_err() {
+        let session = session_info.0.zip(session_info.1).zip(eventtime)
+            .zip(status.pointer("/toolhead/estimated_print_time").and_then(Value::as_f64))
+            .map(|(((boot, pid), eventtime), motion_time)| U1Session { boot, pid, eventtime, clock_offset: motion_time - eventtime })
+            .filter(|session| session.eventtime.is_finite() && session.clock_offset.is_finite());
+        if channel.try_send(U1Message::Initial(status.clone(), eventtime, session)).is_err() {
             retry!("status processing queue full");
         }
         term_info!("[{}] Snapmaker U1 {:?}: status subscription confirmed", number, name);
@@ -480,7 +507,7 @@ async fn process_message<S: Write>(
                     name,
                     message.get("method").and_then(Value::as_str).unwrap_or("Klipper unavailable")
                 );
-                if channel.try_send(U1Message::Reset).is_err() {
+                if channel.try_send(U1Message::KlipperReset).is_err() {
                     retry!("status processing queue full");
                 }
                 *initialized = false;
@@ -488,7 +515,7 @@ async fn process_message<S: Write>(
             }
             Some("notify_klippy_ready") => {
                 term_info!("[{}] Snapmaker U1 {:?}: Klipper ready; resubscribing to printer status", number, name);
-                if channel.try_send(U1Message::Reset).is_err() {
+                if channel.try_send(U1Message::KlipperReset).is_err() {
                     retry!("status processing queue full");
                 }
                 *initialized = false;

@@ -515,9 +515,8 @@ pub trait PrinterDriver {
     fn reconcile_slot_on_connect(&mut self, _slot_id: SlotId, _spool: FullSpoolRecord, _temps: FilamentTemps) -> PrinterResult<ReconnectSlotOutcome> {
         Err(PrinterError::UnsupportedCommand("Reconnect slot reconciliation".into()))
     }
-    fn reconcile_unidentified_slot_on_connect(&mut self, _slot_id: SlotId, _spool: &crate::spool_record::SpoolRecord) -> PrinterResult<bool> {
-        Err(PrinterError::UnsupportedCommand("Unidentified reconnect slot reconciliation".into()))
-    }
+    fn finish_slot_reconciliation(&mut self, _slot_id: &SlotId, _generation: u64, _expected_spool: Option<&str>) {}
+    fn prepare_reconnect_assignment(&mut self, _slot_id: &SlotId, _spool_id: &str) {}
     fn subscribe(&mut self, observer: Weak<RefCell<dyn PrinterObserver>>);
     fn start(&mut self, _framework: Rc<RefCell<Framework>>) {}
     fn acknowledge_slot_consumption_saved(&mut self, slot_id: &SlotId, consumed_since_load_saved_g: f32) -> PrinterResult<()> {

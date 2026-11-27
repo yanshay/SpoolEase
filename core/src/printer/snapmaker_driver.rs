@@ -87,6 +87,7 @@ impl SnapmakerU1PrinterDriver {
                 restore_finished: Default::default(),
                 usage: Default::default(),
                 usage_display_dirty: Default::default(),
+                recovery: Default::default(),
             }),
             config: config.clone(),
             printer_number,
@@ -236,33 +237,15 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
         );
         Ok(super::ReconnectSlotOutcome::MaterialUpdated)
     }
-    fn reconcile_unidentified_slot_on_connect(
-        &mut self,
-        slot_id: SlotId,
-        spool: &crate::spool_record::SpoolRecord,
-    ) -> PrinterResult<bool> {
-        let index = Self::slot_index(&slot_id)?;
-        let (connected, comparable) = self.runtime.state.with_snapshot(|snapshot| {
-            let slot = snapshot.slot_groups.first().and_then(|group| group.slots.get(index));
-            (
-                snapshot.connected,
-                slot.is_some_and(|slot| {
-                    slot.spool_id.as_deref() == Some(spool.id.as_str()) && matches!(&slot.filament, PrinterFilament::Known(_))
-                }),
-            )
-        });
-        if !connected {
-            return Err(PrinterError::PrinterUnavailable("Snapmaker U1 disconnected".into()));
+    fn finish_slot_reconciliation(&mut self, slot_id: &SlotId, generation: u64, expected_spool: Option<&str>) {
+        if let Ok(index) = Self::slot_index(slot_id) {
+            self.runtime.finish_reconciliation(index, generation, expected_spool);
         }
-        if !comparable || self.configuration(index, spool)?.is_none() {
-            return Ok(false);
+    }
+    fn prepare_reconnect_assignment(&mut self, slot_id: &SlotId, spool_id: &str) {
+        if let Ok(index) = Self::slot_index(slot_id) {
+            self.runtime.prepare_reconnect_assignment(index, spool_id);
         }
-        self.dispatch(PrinterCommand::UnassignSpoolFromSlot { slot_id })?;
-        info!(
-            "[{}] Snapmaker U1 slot {} spool {} unassigned: printer material does not match",
-            self.printer_number, index + 1, spool.id
-        );
-        Ok(true)
     }
     fn dispatch(&mut self, command: PrinterCommand) -> PrinterResult<()> {
         match command {
