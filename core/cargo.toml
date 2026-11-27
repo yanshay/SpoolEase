@@ -167,7 +167,8 @@ minicbor = { version = "2.1.3", default-features =false, features = ["alloc", "d
 minicbor-derive = {version = "0.18.3" }
 
 [features]
-default = ["esp32s3", "wt32-sc01-plus", "metrics"]
+default = ["esp32s3", "wt32-sc01-plus", "metrics", "u1_consumption_logs"]
+u1_consumption_logs = []
 
 wt32-sc01-plus=["framework/wt32-sc01-plus"]
 jc8048w550c=["framework/jc8048w550c"]

@@ -16,7 +16,9 @@ use core::cell::{Cell, RefCell};
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Duration, Ticker};
-use framework::{debug, info};
+#[cfg(feature = "u1_consumption_logs")]
+use framework::debug;
+use framework::info;
 use serde_json::{Map, Value, json};
 
 pub(super) enum U1Message {
@@ -48,6 +50,7 @@ pub(super) struct RecoverySlot {
     first_sample: Option<MotionSample>,
     later_peak: Option<MotionSample>,
     skip: Option<&'static str>,
+    #[cfg(feature = "u1_consumption_logs")]
     had_history: bool,
 }
 
@@ -281,6 +284,7 @@ impl U1Runtime {
                         armed[index] = !is_loaded && !loading_in_progress(action);
                         if !inlet && sensor == Some(false) {
                             if slot.spool_id.is_some() || slot.consumed_since_load_g > 0.0 {
+                                #[cfg(feature = "u1_consumption_logs")]
                                 debug!("TEMP: U1 {} slot {} empty on reconnect; clearing {:.3} g for {:?}", self.number, index + 1, slot.consumed_since_load_g, slot.spool_id);
                                 info!(
                                     "[{}] Snapmaker U1 slot {} is empty after connection; clearing spool {:?} and slot usage",
@@ -294,6 +298,7 @@ impl U1Runtime {
                         }
                     } else {
                         if was_loaded && !is_loaded {
+                            #[cfg(feature = "u1_consumption_logs")]
                             debug!("TEMP: U1 {} slot {} unloaded; clearing {:.3} g for {:?}", self.number, index + 1, slot.consumed_since_load_g, slot.spool_id);
                             let spool_id = slot.spool_id.clone();
                             info!("[{}] Snapmaker U1 slot {} filament removed, spool {:?}", self.number, index + 1, spool_id);
@@ -478,9 +483,8 @@ impl U1Runtime {
             let mut accepted = false;
             let mut gap_rate = None;
             let mut observed = false;
-            let mut decision_log = None;
-            let mut counted_mm = 0.0;
-            let mut skipped_peak = false;
+            #[cfg(feature = "u1_consumption_logs")]
+            let (mut decision_log, mut counted_mm, mut skipped_peak) = (None, 0.0, false);
             for MotionSample { e, eventtime, has_filament } in [gap.first_sample.take(), gap.later_peak.take()].into_iter().flatten() {
                 observed = true;
                 let old_peak = load.peak_mm;
@@ -500,6 +504,7 @@ impl U1Runtime {
                             _ => Some("no comparable saved reading"),
                         });
                     accepted = reason.is_none();
+                    #[cfg(feature = "u1_consumption_logs")]
                     if gap.had_history {
                         decision_log = Some((reason.unwrap_or("matched printer and load"), old_peak, e, elapsed));
                     }
@@ -518,8 +523,12 @@ impl U1Runtime {
                     baseline_only = !accepted || !anchor.zip(eventtime).is_some_and(|((old, old_time), time)| {
                         time > old_time && e - old <= 13.0 * (time - old_time)
                     });
-                    skipped_peak = accepted && baseline_only;
+                    #[cfg(feature = "u1_consumption_logs")]
+                    {
+                        skipped_peak = accepted && baseline_only;
+                    }
                 }
+                #[cfg(feature = "u1_consumption_logs")]
                 if old_peak.is_none() {
                     debug!("TEMP: U1 {} T{head} starts from E={e:.3} mm", self.number);
                 }
@@ -533,12 +542,16 @@ impl U1Runtime {
                 }
                 usage_changed |= old_peak != load.peak_mm;
                 if mm > 0.0 {
-                    counted_mm += mm;
+                    #[cfg(feature = "u1_consumption_logs")]
+                    {
+                        counted_mm += mm;
+                    }
                     let grams = load.count(slot, mm, rate);
                     queue_debit(pending_g, slot, grams);
                     self.usage_display_dirty.set(true);
                 }
             }
+            #[cfg(feature = "u1_consumption_logs")]
             if let Some((reason, old_peak, e, elapsed)) = decision_log {
                 let extra = if skipped_peak { "; buffered peak skipped (forward limit or missing time)" } else { "" };
                 debug!("TEMP: U1 {} T{head} reconnect: {reason} (old E={old_peak:?}, first E={e:.3}, elapsed={elapsed:?}); counted {counted_mm:.3} mm{extra}",
@@ -753,6 +766,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
     let mut connect_tag_generations = [0; 4];
     let mut requested_metadata = None;
     let mut display_tick = Ticker::every(Duration::from_secs(3));
+    #[cfg(feature = "u1_consumption_logs")]
     let mut waiting_for_switch_sample = false;
     loop {
         let message = match select(channel.receive(), display_tick.next()).await {
@@ -763,6 +777,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                 }
                 if runtime.usage_display_dirty.replace(false) {
                     let snapshot = runtime.snapshot();
+                    #[cfg(feature = "u1_consumption_logs")]
                     if let Some(group) = snapshot.slot_groups.first() {
                         let usage = runtime.usage.borrow();
                         for (head, (slot, load)) in group.slots.iter().zip(&usage.loads).enumerate() {
@@ -782,13 +797,17 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
         };
         match message {
             reset @ (U1Message::Reset | U1Message::KlipperReset) => {
-                if initialized {
-                    debug!("TEMP: U1 {} disconnected; preserving saved usage", runtime.number);
+                #[cfg(feature = "u1_consumption_logs")]
+                {
+                    if initialized {
+                        debug!("TEMP: U1 {} disconnected; preserving saved usage", runtime.number);
+                    }
+                    waiting_for_switch_sample = false;
                 }
-                waiting_for_switch_sample = false;
                 runtime.set_connected(false);
                 current = Value::Object(Map::new());
                 if matches!(reset, U1Message::KlipperReset) {
+                    #[cfg(feature = "u1_consumption_logs")]
                     debug!("TEMP: U1 {} observed Klipper restart/disconnect; invalidating saved session", runtime.number);
                     runtime.usage.borrow_mut().session = None;
                     runtime.state.mark_dirty();
@@ -816,6 +835,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     usage.session = session;
                     *runtime.recovery.borrow_mut() = core::array::from_fn(|head| {
                         let load = &mut usage.loads[head];
+                        #[cfg(feature = "u1_consumption_logs")]
                         let had_history = load.peak_mm.is_some();
                         if skip.is_some() {
                             load.peak_mm = None;
@@ -826,6 +846,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                             waiting: true,
                             decide: true,
                             original_load: load.identity.clone(),
+                            #[cfg(feature = "u1_consumption_logs")]
                             had_history,
                             skip,
                             ..Default::default()
@@ -857,6 +878,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     let switched = status.pointer("/toolhead/extruder").is_some_and(|head| current.pointer("/toolhead/extruder") != Some(head));
                     let fresh_e = status.pointer("/motion_report/live_position/3").and_then(Value::as_f64);
                     let fresh_velocity = status.pointer("/motion_report/live_extruder_velocity").and_then(Value::as_f64);
+                    #[cfg(feature = "u1_consumption_logs")]
                     if switched {
                         debug!("TEMP: U1 {} tool switch {:?} -> {:?}; reported live E={fresh_e:?}, velocity={fresh_velocity:?}",
                             runtime.number, current.pointer("/toolhead/extruder").and_then(Value::as_str), status.pointer("/toolhead/extruder").and_then(Value::as_str));
@@ -865,6 +887,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                     merge(&mut current, status);
                     request_print_metadata(&mut current, &mut requested_metadata, &commands);
                     let motion = live_sample(&current, fresh_e, fresh_velocity, switched, false);
+                    #[cfg(feature = "u1_consumption_logs")]
                     if waiting_for_switch_sample && let Some((head, e)) = motion {
                         debug!("TEMP: U1 {} T{head} first accepted E after switch: {e:.3} mm", runtime.number);
                         waiting_for_switch_sample = false;

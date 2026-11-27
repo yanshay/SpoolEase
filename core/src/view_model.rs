@@ -4965,6 +4965,7 @@ async fn load_persistent_printer_state(
                     match serde_json::from_str::<printer_domain::PrinterStateFile>(&contents) {
                         Ok(state) if state.revision % 2 == parity as u64 => copies.push((state.revision, contents)),
                         _ => {
+                            #[cfg(feature = "u1_consumption_logs")]
                             framework::debug!("TEMP: U1 {printer_number} rejected state copy {path}");
                             warn!("[{printer_number}] Ignoring invalid U1 state copy {path}");
                             invalid_copy = true;
@@ -4975,15 +4976,17 @@ async fn load_persistent_printer_state(
         }
         copies.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         let mut load_error = None;
-        for (revision, contents) in copies {
+        for (_revision, contents) in copies {
             match view_model.borrow().printer_manager.borrow_mut().load_persistent_state_at(manager_index, &contents, store) {
                 Ok(()) => {
-                    framework::debug!("TEMP: U1 {printer_number} restored state revision {revision}");
+                    #[cfg(feature = "u1_consumption_logs")]
+                    framework::debug!("TEMP: U1 {printer_number} restored state revision {_revision}");
                     term_info!("[{printer_number}] Restored printer state from SDCard");
                     return Ok(true);
                 }
                 Err(err) => {
-                    framework::debug!("TEMP: U1 {printer_number} could not restore state revision {revision}: {err:?}");
+                    #[cfg(feature = "u1_consumption_logs")]
+                    framework::debug!("TEMP: U1 {printer_number} could not restore state revision {_revision}: {err:?}");
                     load_error = Some(err);
                 }
             }
@@ -5385,6 +5388,7 @@ pub async fn store_printers_consume(view_model: Rc<RefCell<ViewModel>>) {
         }
         for (printer_id, spool_id, grams) in pending_spool_consumption {
             let Some(mut spool_rec) = store.get_spool_by_id(&spool_id) else {
+                #[cfg(feature = "u1_consumption_logs")]
                 framework::debug!("TEMP: U1 {} spool {spool_id} not found; {:.3} g still pending", printer_id.as_str(), grams);
                 warn!("Cannot save U1 consumption: spool {spool_id} was not found");
                 continue;
@@ -5393,10 +5397,12 @@ pub async fn store_printers_consume(view_model: Rc<RefCell<ViewModel>>) {
             spool_rec.consumed_since_weight += grams;
             match store.update_spool(spool_rec, None).await {
                 Ok(_) => {
+                    #[cfg(feature = "u1_consumption_logs")]
                     framework::debug!("TEMP: U1 {} saved {:.3} g to spool {spool_id}", printer_id.as_str(), grams);
                     view_model.borrow().printer_manager.borrow_mut().acknowledge_spool_consumption(&printer_id, &spool_id, grams);
                 }
                 Err(err) => {
+                    #[cfg(feature = "u1_consumption_logs")]
                     framework::debug!("TEMP: U1 {} could not save {:.3} g to spool {spool_id}: {err}", printer_id.as_str(), grams);
                     error!("Error updating U1 consumption of spool {spool_id}: {err}");
                 }

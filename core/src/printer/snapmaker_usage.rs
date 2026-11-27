@@ -129,6 +129,7 @@ pub(super) struct U1LoadUsage {
     spool_rate: Option<f32>,
     unassigned_g: f32,
     unconverted_mm: f32,
+    #[cfg(feature = "u1_consumption_logs")]
     #[serde(skip)]
     pub last_conversion: Option<(&'static str, f32)>,
 }
@@ -148,6 +149,7 @@ impl U1LoadUsage {
     pub fn count(&mut self, slot: &mut MaterialSlotSnapshot, mm: f32, print_rate: Option<f32>) -> f32 {
         let material_rate = self.spool_rate.or_else(|| slot_material_rate(slot));
         let mut grams = self.resolve_estimate(slot);
+        #[cfg(feature = "u1_consumption_logs")]
         if mm > 0.0 {
             self.last_conversion = Some(if let Some(rate) = print_rate {
                 ("Orca", rate)

@@ -299,6 +299,7 @@ impl PrinterManager {
             0
         };
         let path = if revision % 2 == 1 { Self::alternate_persistent_state_path(&path) } else { path };
+        #[cfg(feature = "u1_consumption_logs")]
         if revision != 0 {
             debug!("TEMP: U1 {} preparing state revision {revision} at {path}", driver.id().as_str());
         }
@@ -327,6 +328,7 @@ impl PrinterManager {
         let snapshot_state = driver.snapshot_state();
         if driver.kind() == PrinterDriverKind::SnapmakerU1 {
             snapshot_state.persisted_revision.set(snapshot_state.persisted_revision.get() + 1);
+            #[cfg(feature = "u1_consumption_logs")]
             debug!("TEMP: U1 {} saved state revision {}", driver.id().as_str(), snapshot_state.persisted_revision.get());
         }
         snapshot_state.store_succeeded();

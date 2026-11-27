@@ -8,7 +8,9 @@ use alloc::{
 };
 use core::cell::RefCell;
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
-use framework::{debug, info, prelude::Framework, term_error, utils::SpawnerHeapExt, warn};
+#[cfg(feature = "u1_consumption_logs")]
+use framework::debug;
+use framework::{info, prelude::Framework, term_error, utils::SpawnerHeapExt, warn};
 use serde_json::{Value, json};
 
 use super::snapmaker_comm::snapmaker_u1_comm_task;
@@ -294,9 +296,11 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                     let slot = slot_in_snapshot_mut(snapshot, &slot_id).ok_or_else(|| PrinterError::SlotNotFound(slot_id.clone()))?;
                     let mut usage = self.runtime.usage.borrow_mut();
                     let record = &spool.spool_rec;
+                    #[cfg(feature = "u1_consumption_logs")]
                     let previous = slot.spool_id.clone();
                     let grams = usage.loads[index].assign(slot, record.id.clone(), record.consumed_since_weight, &record.material_type, &record.material_subtype);
                     queue_debit(&mut usage.pending_g, slot, grams);
+                    #[cfg(feature = "u1_consumption_logs")]
                     debug!("TEMP: U1 {} slot {} assignment {:?} -> {}; queued {:.3} g, slot total {:.3} g, PLA estimate {:.3} g",
                         self.printer_number, index + 1, previous, record.id, grams, slot.consumed_since_load_g, slot.estimated_unconverted_g);
                     Ok(())
@@ -319,6 +323,7 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
                     .map_err(|err| PrinterError::DriverError(format!("Failed to queue U1 slot reset: {err:?}")))?;
                 self.runtime.state.try_update(true, |snapshot| {
                     let slot = slot_in_snapshot_mut(snapshot, &slot_id).ok_or_else(|| PrinterError::SlotNotFound(slot_id.clone()))?;
+                    #[cfg(feature = "u1_consumption_logs")]
                     debug!("TEMP: U1 {} slot {} manually cleared; dropping {:.3} g from slot display for {:?}",
                         self.printer_number, index + 1, slot.consumed_since_load_g, slot.spool_id);
                     self.runtime.usage.borrow_mut().loads[index].clear(slot);
