@@ -1,10 +1,12 @@
 use super::snapmaker_driver::{U1Channel, U1CommandChannel};
-use super::snapmaker_rfid::{RfidLoad, RfidSettingsApplied};
+use super::snapmaker_rfid::{RfidLoad, RfidSettingsApplied, SlotLoads};
 use super::snapmaker_usage::{EXTRUDERS, LoadIdentity, PrintConversion, U1Session, U1Usage, print_rate, queue_debit};
 use super::{
     MaterialSlotPresenceChange, MaterialSlotPresenceChangeKind, PrintState, PrinterChange, PrinterEvent, PrinterEventKind, PrinterFilament,
-    PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotState, U1LoadRfid,
+    PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotId, SlotLoadContext, SlotLoadToken, SlotState,
 };
+use crate::app_config::AppConfig;
+use crate::store::Store;
 use alloc::{
     boxed::Box,
     format,
@@ -38,6 +40,9 @@ pub(super) struct U1Runtime {
     pub usage: RefCell<U1Usage>,
     pub usage_display_dirty: Cell<bool>,
     pub recovery: RefCell<[RecoverySlot; 4]>,
+    pub slot_loads: RefCell<SlotLoads>,
+    pub store: Rc<Store>,
+    pub app_config: Rc<RefCell<AppConfig>>,
 }
 
 #[derive(Default)]
@@ -96,6 +101,10 @@ fn card_uid(info: Option<&Value>) -> Option<String> {
 }
 
 impl U1Runtime {
+    pub(super) fn slot_id(index: usize) -> SlotId {
+        SlotId::new(format!("snapmaker_u1:{index}"))
+    }
+
     pub(super) fn prepare_reconnect_assignment(&self, index: usize, spool_id: &str) {
         let mut recovery = self.recovery.borrow_mut();
         let gap = &mut recovery[index];
@@ -112,7 +121,7 @@ impl U1Runtime {
         self.usage_display_dirty.set(true);
     }
 
-    pub(super) fn finish_reconciliation(&self, index: usize, generation: u64, expected_spool: Option<&str>) {
+    fn finish_reconciliation(&self, index: usize, generation: u64, expected_spool: Option<&str>) {
         let gap = &mut self.recovery.borrow_mut()[index];
         if gap.decide && gap.waiting && gap.generation == generation {
             let mut mismatched = false;
@@ -132,6 +141,22 @@ impl U1Runtime {
         }
     }
 
+    fn assign_from_rfid(&self, commands: &U1CommandChannel, index: usize, tag: &str, reconnect_generation: Option<u64>) {
+        let spool_id = self.store.get_spool_id_by_tag_id(tag);
+        let result = spool_id.as_deref().map(|spool_id| {
+            info!("[{}] Snapmaker U1 slot {} RFID matched spool {}", self.number, index + 1, spool_id);
+            self.configure_tagged_spool(commands, index, spool_id, reconnect_generation.is_some())
+        });
+        if let Some(generation) = reconnect_generation {
+            self.finish_reconciliation(index, generation, spool_id.as_deref());
+        } else if spool_id.is_none() {
+            info!("[{}] Snapmaker U1 slot {} RFID {} has no linked spool", self.number, index + 1, tag);
+        }
+        if let Some((spool_id, result)) = spool_id.zip(result) {
+            self.notify(PrinterEventKind::SlotConfigurationFinished { slot_id: Self::slot_id(index), spool_id, result });
+        }
+    }
+
     pub(super) fn snapshot(&self) -> super::PrinterSnapshot {
         self.state.clone_snapshot()
     }
@@ -148,6 +173,11 @@ impl U1Runtime {
             }
         }
         self.observers.borrow_mut().retain(|observer| observer.strong_count() > 0);
+    }
+
+    fn prefer_staged_spool_on_load(&self) -> bool {
+        self.observers.borrow().iter().filter_map(Weak::upgrade)
+            .any(|observer| observer.borrow().prefer_staged_spool_on_load())
     }
 
     fn set_connected(&self, connected: bool) {
@@ -180,8 +210,6 @@ impl U1Runtime {
         let previous_snapshot = self.state.clone_snapshot();
         let mut snapshot = previous_snapshot.clone();
         let mut changes = Vec::new();
-        let mut rfid_invalidations = Vec::new();
-        let mut rfid_events = Vec::new();
         let mut usage = self.usage.borrow_mut();
         let mut recovery = self.recovery.borrow_mut();
         if let Some(group) = snapshot.slot_groups.first_mut() {
@@ -199,7 +227,7 @@ impl U1Runtime {
                 let detector_info = detector.and_then(|v| v.get("info")).and_then(|v| v.get(index));
                 let read = &mut rfid[index];
                 let info_changed = detector_info.is_some() && detector_info != rfid_info[index].as_ref();
-                let (invalidated, finished) = read.update(initial, inlet, detector_state, info_changed, card_uid(detector_info));
+                let invalidated = read.update(initial, inlet, detector_state, info_changed, card_uid(detector_info));
                 rfid_info[index] = detector_info.cloned();
                 if invalidated {
                     let gap = &mut recovery[index];
@@ -209,12 +237,7 @@ impl U1Runtime {
                         gap.clear_samples();
                         gap.skip = Some("load changed during reconciliation");
                     }
-                    rfid_invalidations.push(PrinterEventKind::U1RfidInvalidated { slot_id: slot.id.clone() });
-                }
-                if finished {
-                    rfid_events.push(PrinterEventKind::U1RfidReadFinished {
-                        slot_id: slot.id.clone(), generation: read.generation, tag_id: read.tag_id.clone(),
-                    });
+                    self.slot_loads.borrow_mut().clear(index);
                 }
                 let sensor = data
                     .get(format!("filament_motion_sensor e{index}_filament"))
@@ -306,12 +329,14 @@ impl U1Runtime {
                             recovery[index].clear_samples();
                             recovery[index].tag = None;
                             recovery[index].skip = Some("load removed");
-                            changes.push(MaterialSlotPresenceChange {
+                            self.slot_loads.borrow_mut().clear(index);
+                            read.select_assignment_source(true);
+                            changes.push((index, MaterialSlotPresenceChange {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Removed,
                                 spool_id,
-                                u1_rfid: None,
-                            });
+                                load: None,
+                            }));
                         } else if !was_loaded && is_loaded && armed[index] {
                             info!(
                                 "[{}] Snapmaker U1 slot {} filament loaded ({})",
@@ -319,15 +344,12 @@ impl U1Runtime {
                                 index + 1,
                                 if new.toolhead { "toolhead" } else { "feeder" }
                             );
-                            changes.push(MaterialSlotPresenceChange {
+                            changes.push((index, MaterialSlotPresenceChange {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Inserted,
                                 spool_id: None,
-                                u1_rfid: if read.active {
-                                    read.reported_load = !read.complete;
-                                    Some(U1LoadRfid { generation: read.generation, tag_id: read.tag_id.clone(), pending: !read.complete })
-                                } else { None },
-                            });
+                                load: None,
+                            }));
                             armed[index] = false;
                         }
                         if !is_loaded && !loading_in_progress(action) {
@@ -584,14 +606,17 @@ impl U1Runtime {
         } else if usage_changed {
             self.state.mark_dirty();
         }
-        for event in rfid_invalidations {
-            self.notify(event);
-        }
         if !changes.is_empty() {
+            // Match the app's existing rule: only a single insertion triggers assignment.
+            let mut insertions = changes.iter_mut().filter(|(_, change)| change.change == MaterialSlotPresenceChangeKind::Inserted);
+            if let Some((index, change)) = insertions.next() && insertions.next().is_none() {
+                let prefer_staged_spool = self.prefer_staged_spool_on_load();
+                let token = SlotLoadToken(self.slot_loads.borrow_mut().begin(*index));
+                change.load = Some(SlotLoadContext { token, prefer_staged_spool });
+                rfid[*index].select_assignment_source(prefer_staged_spool);
+            }
+            let changes = changes.into_iter().map(|(_, change)| change).collect();
             self.notify(PrinterEventKind::MaterialSlotPresenceChanged { changes });
-        }
-        for event in rfid_events {
-            self.notify(event);
         }
     }
 }
@@ -675,20 +700,11 @@ fn request_print_metadata(current: &mut Value, requested: &mut Option<String>, c
     }
 }
 
-/// Reconcile slots after connection without staging or synthesizing load/unload events.
-///
-/// Both sensors empty clears the assignment; missing sensor readings do not prove
-/// absence. With filament present, a known RFID identifies the spool: assign it
-/// if different, or update its printer configuration only if it differs. Without
-/// a known RFID, retain an existing assignment only if its material, subtype,
-/// brand and colors match the printer; otherwise unassign it without clearing
-/// printer settings. A configuration match is only an assumption, not a way to
-/// identify an unassigned spool. Normal connected operation remains unchanged.
-/// The main idea is deal with situations on disconnect/connect from printer in 
-/// case something changed while not connected, whether due to printer restart 
-/// or spoolease restart, and considering the fact on printer restart Snapmaker U1
-/// reapplies RFID info and overriding configured slot information if made
-fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad; 4], generations: &[u64; 4], pending: &mut [bool; 4]) {
+/// Reconcile occupied slots without staging or synthesizing load events. Usage
+/// recovery stays blocked until the lookup and any assignment have finished.
+fn reconcile_connect_tags(
+    runtime: &U1Runtime, commands: &U1CommandChannel, current: &Value, rfid: &[RfidLoad; 4], generations: &[u64; 4], pending: &mut [bool; 4],
+) {
     for (index, read) in rfid.iter().enumerate() {
         if !pending[index] {
             continue;
@@ -725,17 +741,10 @@ fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad
                 let load = &mut usage.loads[index];
                 let mut replaced = None;
                 runtime.state.update(false, |snapshot| {
-                    if let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(index)) {
-                        if let Some(old) = gap.original_load.as_ref() {
-                            if old.different_tag(tag_id.as_deref()) {
-                                replaced = Some("RFID changed");
-                            } else if old.different_unidentified_material(&LoadIdentity::new(slot, tag_id.clone())) {
-                                replaced = Some("unidentified load settings changed");
-                            }
-                        }
-                        if replaced.is_some() {
-                            load.clear(slot);
-                        }
+                    if let Some(slot) = snapshot.slot_groups.first_mut().and_then(|group| group.slots.get_mut(index))
+                        && let Some(old) = gap.original_load.as_ref()
+                    {
+                        replaced = load.reset_if_replaced(slot, old, tag_id.as_deref());
                     }
                 });
                 if replaced.is_some() {
@@ -745,8 +754,11 @@ fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad
                 }
             }
             pending[index] = false;
-            let slot_id = super::SlotId::new(format!("snapmaker_u1:{index}"));
-            runtime.notify(PrinterEventKind::U1ReconnectSlot { slot_id, generation: read.generation, tag_id });
+            if let Some(tag) = tag_id {
+                runtime.assign_from_rfid(commands, index, &tag, Some(read.generation));
+            } else {
+                runtime.finish_reconciliation(index, read.generation, None);
+            }
         }
     }
 }
@@ -818,6 +830,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                 requested_metadata = None;
                 connect_tags_pending.fill(false);
                 reconciled.fill(false);
+                runtime.slot_loads.borrow_mut().reset();
                 for read in &mut rfid {
                     read.reset();
                 }
@@ -867,7 +880,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                 for (generation, read) in connect_tag_generations.iter_mut().zip(&rfid) {
                     *generation = read.generation;
                 }
-                reconcile_connect_tags(&runtime, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
+                reconcile_connect_tags(&runtime, &commands, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
             }
             U1Message::Update(status, eventtime) => {
                 if initialized {
@@ -899,20 +912,15 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                         waiting_for_switch_sample = false;
                     }
                     runtime.apply(&current, false, motion, eventtime, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
-                    reconcile_connect_tags(&runtime, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
+                    reconcile_connect_tags(&runtime, &commands, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
                     for (index, applied) in rfid_settings.into_iter().enumerate() {
-                        let Some(applied) = applied else { continue };
-                        // Look up the assignment after applying presence changes from this update.
-                        let event = runtime.state.with_snapshot(|snapshot| {
-                            let slot = snapshot.slot_groups.first()?.slots.get(index)?;
-                            Some(PrinterEventKind::U1RfidSettingsApplied {
-                                slot_id: slot.id.clone(),
-                                spool_id: slot.spool_id.clone()?,
-                                previous_k: applied.previous_k,
-                            })
-                        });
-                        if let Some(event) = event {
-                            runtime.notify(event);
+                        if let Some(applied) = applied {
+                            runtime.restore_rfid_settings(&commands, index, applied.previous_k);
+                        }
+                    }
+                    for (index, read) in rfid.iter_mut().enumerate() {
+                        if let Some(tag) = read.take_assignment_tag() {
+                            runtime.assign_from_rfid(&commands, index, tag, None);
                         }
                     }
                 }

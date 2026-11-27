@@ -37,21 +37,47 @@ impl RfidSettingsApplied {
 }
 
 #[derive(Default)]
+pub(super) struct SlotLoads {
+    current: [Option<u64>; 4],
+    next: u64,
+}
+
+impl SlotLoads {
+    pub fn begin(&mut self, index: usize) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.current[index] = Some(self.next);
+        self.next
+    }
+
+    pub fn is_current(&self, index: usize, token: u64) -> bool {
+        self.current[index] == Some(token)
+    }
+
+    pub fn clear(&mut self, index: usize) {
+        self.current[index] = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.current.fill(None);
+    }
+}
+
+#[derive(Default)]
 pub(super) struct RfidLoad {
     pub generation: u64,
     inlet: Option<bool>,
     detector_state: Option<u64>,
-    pub active: bool,
+    active: bool,
     detecting: bool,
     pub complete: bool,
     pub tag_id: Option<String>,
-    pub reported_load: bool,
+    assign_from_tag: bool,
     ambiguous: bool,
 }
 
 impl RfidLoad {
-    // Returns (invalidate previous load, completed read after a reported load).
-    pub fn update(&mut self, initial: bool, inlet: Option<bool>, state: Option<u64>, info_changed: bool, uid: Option<String>) -> (bool, bool) {
+    // Returns whether the inlet invalidated the previous load.
+    pub fn update(&mut self, initial: bool, inlet: Option<bool>, state: Option<u64>, info_changed: bool, uid: Option<String>) -> bool {
         if initial {
             self.inlet = inlet;
             self.detector_state = state;
@@ -59,9 +85,9 @@ impl RfidLoad {
             self.detecting = false;
             self.complete = false;
             self.tag_id = None;
-            self.reported_load = false;
+            self.assign_from_tag = false;
             self.ambiguous = false;
-            return (false, false);
+            return false;
         }
         let invalidated = inlet != self.inlet && inlet.is_some();
         if invalidated {
@@ -71,9 +97,8 @@ impl RfidLoad {
             self.detecting = false;
             self.complete = false;
             self.tag_id = None;
-            self.reported_load = false;
+            self.assign_from_tag = false;
         }
-        let mut report = false;
         if self.active {
             if state == Some(1) && self.detector_state != Some(1) {
                 self.ambiguous = false;
@@ -85,18 +110,28 @@ impl RfidLoad {
                 self.detecting = false;
                 self.complete = true;
                 self.tag_id = uid;
-                report = self.reported_load;
-                self.reported_load = false;
             }
         }
         self.inlet = inlet;
         self.detector_state = state;
-        (invalidated, report)
+        invalidated
+    }
+
+    pub fn select_assignment_source(&mut self, prefer_staged_spool: bool) {
+        self.assign_from_tag = self.active && !prefer_staged_spool;
+    }
+
+    pub fn take_assignment_tag(&mut self) -> Option<&str> {
+        if !self.complete || !self.assign_from_tag {
+            return None;
+        }
+        self.assign_from_tag = false;
+        self.tag_id.as_deref()
     }
 
     pub fn reset(&mut self) {
         self.active = false;
-        self.reported_load = false;
+        self.assign_from_tag = false;
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -177,7 +212,7 @@ mod tests {
     fn retains_failed_attempt_and_clears_on_removal() {
         let mut load = RfidLoad::default();
         load.update(true, Some(false), Some(0), false, None);
-        assert!(load.update(false, Some(true), Some(1), false, None).0);
+        assert!(load.update(false, Some(true), Some(1), false, None));
         load.update(false, Some(true), Some(0), true, Some("30DC6DDF".into()));
         // A feed failure does not change the inlet or the recorded UID.
         load.update(false, Some(true), Some(0), false, Some("30DC6DDF".into()));
@@ -193,10 +228,12 @@ mod tests {
         let mut load = RfidLoad::default();
         load.update(true, Some(false), Some(0), false, Some("0012E3DF".into()));
         load.update(false, Some(true), Some(1), false, Some("0012E3DF".into()));
-        load.reported_load = true;
-        assert!(load.update(false, Some(true), Some(0), false, Some("0012E3DF".into())).1);
+        load.select_assignment_source(false);
+        assert!(load.take_assignment_tag().is_none());
+        load.update(false, Some(true), Some(0), false, Some("0012E3DF".into()));
         assert_eq!(load.tag_id.as_deref(), Some("0012E3DF"));
-        assert!(!load.update(false, Some(true), Some(0), false, Some("0012E3DF".into())).1);
+        assert_eq!(load.take_assignment_tag(), Some("0012E3DF"));
+        assert!(load.take_assignment_tag().is_none());
     }
 
     #[test]
@@ -204,9 +241,80 @@ mod tests {
         let mut load = RfidLoad::default();
         load.update(true, Some(false), Some(0), false, None);
         load.update(false, Some(true), Some(1), false, None);
+        load.select_assignment_source(false);
+        load.update(false, Some(false), Some(1), false, None);
+        load.update(false, Some(false), Some(0), true, Some("REMOVED".into()));
+        assert!(load.take_assignment_tag().is_none());
         load.update(false, Some(false), Some(1), false, None);
         load.update(false, Some(true), Some(1), false, None);
+        load.select_assignment_source(false);
         load.update(false, Some(true), Some(0), true, Some("OLD".into()));
         assert!(!load.complete && load.tag_id.is_none());
+        assert!(load.take_assignment_tag().is_none());
+        load.update(false, Some(true), Some(1), false, None);
+        load.update(false, Some(true), Some(0), true, Some("NEW".into()));
+        assert_eq!(load.take_assignment_tag(), Some("NEW"));
+    }
+
+    #[test]
+    fn staged_spool_wins_whether_tag_finishes_before_or_after_load() {
+        for read_finishes_first in [false, true] {
+            let mut load = RfidLoad::default();
+            load.update(true, Some(false), Some(0), false, None);
+            load.update(false, Some(true), Some(1), false, None);
+            if !read_finishes_first {
+                load.select_assignment_source(true);
+            }
+            load.update(false, Some(true), Some(0), true, Some("TAG-B".into()));
+            if read_finishes_first {
+                load.select_assignment_source(true);
+            }
+            assert_eq!(load.tag_id.as_deref(), Some("TAG-B"));
+            assert!(load.take_assignment_tag().is_none());
+        }
+    }
+
+    #[test]
+    fn completed_read_before_load_can_be_assigned_once() {
+        let mut load = RfidLoad::default();
+        load.update(true, Some(false), Some(0), false, None);
+        load.update(false, Some(true), Some(1), false, None);
+        load.update(false, Some(true), Some(0), true, Some("TAG".into()));
+        assert!(load.take_assignment_tag().is_none());
+        load.select_assignment_source(false);
+        assert_eq!(load.take_assignment_tag(), Some("TAG"));
+        assert!(load.take_assignment_tag().is_none());
+    }
+
+    #[test]
+    fn queued_staging_choice_cannot_follow_a_spool_to_a_replacement_or_reconnect() {
+        let mut slots = SlotLoads::default();
+        let first = slots.begin(0);
+        let other = slots.begin(1);
+        assert!(slots.is_current(0, first));
+        slots.clear(0);
+        assert!(!slots.is_current(0, first));
+        let replacement = slots.begin(0);
+        assert!(!slots.is_current(0, first));
+        assert!(slots.is_current(0, replacement));
+        assert!(slots.is_current(1, other));
+        slots.reset();
+        assert!(!slots.is_current(0, replacement));
+        slots.begin(0);
+        assert!(!slots.is_current(0, replacement));
+    }
+
+    #[test]
+    fn disconnect_discards_an_in_flight_assignment() {
+        let mut load = RfidLoad::default();
+        load.update(true, Some(false), Some(0), false, None);
+        load.update(false, Some(true), Some(1), false, None);
+        load.select_assignment_source(false);
+        let generation = load.generation;
+
+        load.reset();
+        assert_ne!(load.generation, generation);
+        load.update(true, Some(true), Some(0), true, Some("TAG".into()));
+        assert!(load.take_assignment_tag().is_none());
     }
 }

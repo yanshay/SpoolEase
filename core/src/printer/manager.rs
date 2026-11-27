@@ -3,12 +3,12 @@ use core::cell::RefCell;
 use framework::{debug, framework::Framework};
 use shared::gcode_analysis_task::GcodeAnalysisPool;
 
-use crate::app_config::{FakePrinterConfig, SnapmakerU1PrinterConfig};
+use crate::app_config::{AppConfig, FakePrinterConfig, SnapmakerU1PrinterConfig};
 use crate::bambu::BambuPrinter;
 use crate::store::Store;
 
 use super::{
-    DriverSpecificQuery, DriverSpecificQueryResult, PRINTER_STATE_FILE_VERSION, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterDriverKind, PrinterError,
+    DriverSpecificQuery, DriverSpecificQueryResult, PRINTER_STATE_FILE_VERSION, PrinterCapabilities, PrinterCommand, PrinterDriver, PrinterError,
     PrinterId, PrinterObserver, PrinterPersistentStateLoadError, PrinterPersistentStatePayload, PrinterResult, PrinterRuntimePersistenceFuture,
     PrinterRuntimePersistenceRequestKind, PrinterSnapshot, PrinterSnapshotState, PrinterStateFile, SlotId, bambu_adapter::BambuPrinterDriver,
     fake_driver::FakePrinterDriver, sanitize_loaded_snapshot, snapmaker_driver::SnapmakerU1PrinterDriver,
@@ -44,9 +44,11 @@ impl PrinterManager {
         self.add_driver(Box::new(FakePrinterDriver::new(name, config, printer_number)));
     }
 
-    pub fn add_snapmaker_u1_printer(&mut self, name: Option<String>, config: &SnapmakerU1PrinterConfig) -> PrinterResult<()> {
+    pub fn add_snapmaker_u1_printer(
+        &mut self, name: Option<String>, config: &SnapmakerU1PrinterConfig, store: Rc<Store>, app_config: Rc<RefCell<AppConfig>>,
+    ) -> PrinterResult<()> {
         let printer_number = self.printers.len() + 1;
-        self.add_driver(Box::new(SnapmakerU1PrinterDriver::new(name, config, printer_number)?));
+        self.add_driver(Box::new(SnapmakerU1PrinterDriver::new(name, config, printer_number, store, app_config)?));
         Ok(())
     }
 
@@ -120,30 +122,9 @@ impl PrinterManager {
             .dispatch(command)
     }
 
-    pub fn reconcile_slot_on_connect_by_id(
-        &mut self,
-        printer_id: &PrinterId,
-        slot_id: SlotId,
-        spool: crate::spool_record::FullSpoolRecord,
-        temps: super::FilamentTemps,
-    ) -> PrinterResult<super::ReconnectSlotOutcome> {
-        self.printers
-            .iter_mut()
-            .find(|printer| printer.id() == printer_id)
-            .ok_or_else(|| PrinterError::PrinterUnavailable(format!("printer id {}", printer_id.as_str())))?
-            .reconcile_slot_on_connect(slot_id, spool, temps)
-    }
-
-    pub fn finish_slot_reconciliation(&mut self, printer_id: &PrinterId, slot_id: &SlotId, generation: u64, expected_spool: Option<&str>) {
-        if let Some(printer) = self.printers.iter_mut().find(|printer| printer.id() == printer_id) {
-            printer.finish_slot_reconciliation(slot_id, generation, expected_spool);
-        }
-    }
-
-    pub fn prepare_reconnect_assignment(&mut self, printer_id: &PrinterId, slot_id: &SlotId, spool_id: &str) {
-        if let Some(printer) = self.printers.iter_mut().find(|printer| printer.id() == printer_id) {
-            printer.prepare_reconnect_assignment(slot_id, spool_id);
-        }
+    pub fn is_current_slot_load(&self, printer_id: &PrinterId, slot_id: &SlotId, token: super::SlotLoadToken) -> bool {
+        self.printers.iter().find(|printer| printer.id() == printer_id)
+            .is_some_and(|printer| printer.is_current_slot_load(slot_id, token))
     }
 
     pub fn acknowledge_slot_consumption_saved_by_id(
@@ -163,6 +144,10 @@ impl PrinterManager {
         self.printers.iter().flat_map(|printer| {
             printer.pending_spool_consumption().into_iter().map(|(spool_id, grams)| (printer.id().clone(), spool_id, grams))
         }).collect()
+    }
+
+    pub fn slot_consumption_snapshots(&self) -> impl Iterator<Item = PrinterSnapshotState> + '_ {
+        self.printers.iter().filter(|printer| printer.uses_slot_consumption_debits()).map(|printer| printer.snapshot_state())
     }
 
     pub fn acknowledge_spool_consumption(&mut self, printer_id: &PrinterId, spool_id: &str, grams: f32) {
@@ -192,7 +177,7 @@ impl PrinterManager {
     }
 
     pub fn alternates_persistent_state_at(&self, index: usize) -> bool {
-        self.printers.get(index).is_some_and(|printer| printer.kind() == PrinterDriverKind::SnapmakerU1)
+        self.printers.get(index).is_some_and(|printer| printer.alternates_persistent_state())
     }
 
     pub fn alternate_persistent_state_path(path: &str) -> String {
@@ -288,12 +273,13 @@ impl PrinterManager {
         }
 
         debug!("[{printer_number}] Dirty status: Generic({generic_dirty}), Private({private_dirty})");
-        if driver.kind() == PrinterDriverKind::SnapmakerU1 && generic_dirty {
-            debug!("[{printer_number}] Snapmaker U1 dirty status: slot data changed");
+        let alternates = driver.alternates_persistent_state();
+        if alternates && generic_dirty {
+            debug!("[{printer_number}] Alternating printer state: slot data changed");
         }
 
         snapshot_state.begin_store();
-        let revision = if driver.kind() == PrinterDriverKind::SnapmakerU1 {
+        let revision = if alternates {
             snapshot_state.persisted_revision.get() + 1
         } else {
             0
@@ -326,7 +312,7 @@ impl PrinterManager {
     pub fn persistent_state_store_succeeded_at(&mut self, index: usize) -> Result<(), String> {
         let driver = self.printers.get_mut(index).ok_or_else(|| format!("printer index {index}"))?;
         let snapshot_state = driver.snapshot_state();
-        if driver.kind() == PrinterDriverKind::SnapmakerU1 {
+        if driver.alternates_persistent_state() {
             snapshot_state.persisted_revision.set(snapshot_state.persisted_revision.get() + 1);
             #[cfg(feature = "u1_consumption_logs")]
             debug!("TEMP: U1 {} saved state revision {}", driver.id().as_str(), snapshot_state.persisted_revision.get());

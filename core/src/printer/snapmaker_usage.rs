@@ -61,15 +61,6 @@ impl LoadIdentity {
         self.tag.is_none() && next.tag.is_none() && self.material.is_some() && self.material == next.material
     }
 
-    pub fn different_tag(&self, next: Option<&str>) -> bool {
-        self.tag.as_deref().zip(next).is_some_and(|(a, b)| a != b)
-    }
-
-    pub fn different_unidentified_material(&self, next: &Self) -> bool {
-        self.spool.is_none() && next.spool.is_none() && self.tag.is_none() && next.tag.is_none()
-            && self.material.as_ref().zip(next.material.as_ref()).is_some_and(|(a, b)| a != b)
-    }
-
     pub fn identifies_spool(&self, spool_id: &str, tag: Option<&str>) -> bool {
         if let Some((old, new)) = self.tag.as_deref().zip(tag) {
             old == new
@@ -135,6 +126,23 @@ pub(super) struct U1LoadUsage {
 }
 
 impl U1LoadUsage {
+    pub fn reset_if_replaced(
+        &mut self, slot: &mut MaterialSlotSnapshot, original: &LoadIdentity, tag: Option<&str>,
+    ) -> Option<&'static str> {
+        let reason = if original.tag.as_deref().zip(tag).is_some_and(|(a, b)| a != b) {
+            "RFID changed"
+        } else if original.spool.is_none() && slot.spool_id.is_none() && original.tag.is_none() && tag.is_none()
+            && matches!((&original.material, &slot.filament), (Some((material, subtype, brand, colors)), PrinterFilament::Known(current)) if
+                material != &current.material_type || subtype != &current.material_subtype || brand != &current.brand || colors != &current.color_codes)
+        {
+            "unidentified load settings changed"
+        } else {
+            return None;
+        };
+        self.clear(slot);
+        Some(reason)
+    }
+
     pub fn observe(&mut self, e: f64, has_filament: bool) -> f32 {
         let old = self.peak_mm;
         if old.is_none_or(|value| e > value) {

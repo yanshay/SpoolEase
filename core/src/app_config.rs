@@ -19,6 +19,7 @@ use shared::load_cell::LoadCellCalibrationConfig;
 
 use crate::certgen::{self, CertificateValidity, DEFAULT_CA_SUBJECT};
 use crate::printer::{PrinterDriverKind, PrinterId};
+use crate::types::FilamentSupInfo;
 use crate::utils::sha256_hex;
 
 pub const SPOOLS_CATALOG: &str = include_str!("../data/Spool-Core-Weights.csv");
@@ -622,6 +623,47 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn filament_info(&self, search_code: &str, material: Option<&str>) -> Option<FilamentSupInfo> {
+        fn find(list: &str, code: &str, base: bool, from_material: bool) -> Option<FilamentSupInfo> {
+            list.lines().find_map(|line| {
+                let mut fields = line.split(',');
+                let id = fields.next()?;
+                let name = fields.next()?;
+                let low = fields.next()?;
+                let high = fields.next()?;
+                (id == code).then(|| FilamentSupInfo {
+                    origin_is_material: from_material,
+                    base_filament: base,
+                    slicer_name: if name.starts_with('"') && name.ends_with('"') && name.len() >= 2 {
+                        name[1..name.len() - 1].replace("\"\"", "\"")
+                    } else {
+                        name.to_string()
+                    },
+                    slicer_code: id.to_string(),
+                    nozzle_temp_low: low.parse().unwrap_or_default(),
+                    nozzle_temp_high: high.parse().unwrap_or_default(),
+                })
+            })
+        }
+
+        find(BASE_FILAMENTS, search_code, true, false)
+            .or_else(|| find(self.custom_filaments.as_deref().unwrap_or_default(), search_code, false, false))
+            .or_else(|| {
+                let material = material?;
+                let code = MATERIALS.lines().skip(1).find_map(|line| {
+                    let mut fields = line.split(',');
+                    if fields.next()? != material {
+                        return None;
+                    }
+                    let id = fields.next()?;
+                    fields.next()?.parse::<u32>().ok()?;
+                    fields.next()?.parse::<u32>().ok()?;
+                    Some(id)
+                })?;
+                find(BASE_FILAMENTS, code, true, true)
+            })
+    }
+
     #[allow(dead_code)]
     pub fn missing_configs(&self, log: bool) -> bool {
         if self.configured_printers.printers.is_empty() {

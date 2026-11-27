@@ -248,6 +248,7 @@ impl BambuPrinterDriver {
 
     // Handles Bambu-only commands behind the generic command enum.
     fn dispatch_driver_specific(printer: &mut BambuPrinter, command: DriverSpecificCommand) -> PrinterResult<()> {
+        #[allow(unreachable_patterns)] // Only Bambu currently needs a driver-specific command.
         match command {
             DriverSpecificCommand::Bambu(BambuDriverCommand::AddPressureAdvance(command)) => Self::add_pressure_advance(printer, &command),
             _ => Err(PrinterError::UnsupportedCommand("Command not supported by Bambu".into())),
@@ -776,7 +777,7 @@ impl BambuPrinterObserver for BambuPrinterEventBridge {
                 let new_exists = ((new_tray_exist_bits >> tray_bit) & 0x01) != 0;
                 if !prev_exists && new_exists {
                     changes.push(MaterialSlotPresenceChange {
-                        u1_rfid: None,
+                        load: None,
                         slot_id: BambuPrinterDriver::slot_id_from_tray_id(tray_id as i32),
                         change: MaterialSlotPresenceChangeKind::Inserted,
                         spool_id: bambu_printer.snapshot_slot_spool_id(tray_id),
@@ -787,7 +788,7 @@ impl BambuPrinterObserver for BambuPrinterEventBridge {
 
         for (tray_id, spool_id) in removed_tags {
             changes.push(MaterialSlotPresenceChange {
-                u1_rfid: None,
+                load: None,
                 slot_id: BambuPrinterDriver::slot_id_from_tray_id(*tray_id as i32),
                 change: MaterialSlotPresenceChangeKind::Removed,
                 spool_id: Some(spool_id.clone()),

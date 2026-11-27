@@ -462,17 +462,16 @@ pub enum SlotAssignMode {
     WritePrinterMaterial,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReconnectSlotOutcome {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlotConfigurationOutcome {
     Unchanged,
     MaterialUpdated,
     SpoolAssigned,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverSpecificCommand {
     Bambu(crate::bambu::driver_specific::BambuDriverCommand),
-    SnapmakerU1(snapmaker_driver::SnapmakerU1DriverCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,6 +502,10 @@ pub type PrinterRuntimePersistenceFuture = Pin<Box<dyn Future<Output = Result<()
 
 pub trait PrinterObserver {
     fn on_printer_event(&mut self, event: PrinterEvent);
+    /// App policy sampled when filament is inserted, before an automatic tag assignment.
+    fn prefer_staged_spool_on_load(&self) -> bool {
+        false
+    }
 }
 
 pub trait PrinterDriver {
@@ -513,11 +516,9 @@ pub trait PrinterDriver {
     fn snapshot_state(&self) -> PrinterSnapshotState;
     fn snapshot(&self) -> PrinterSnapshot;
     fn dispatch(&mut self, command: PrinterCommand) -> PrinterResult<()>;
-    fn reconcile_slot_on_connect(&mut self, _slot_id: SlotId, _spool: FullSpoolRecord, _temps: FilamentTemps) -> PrinterResult<ReconnectSlotOutcome> {
-        Err(PrinterError::UnsupportedCommand("Reconnect slot reconciliation".into()))
+    fn is_current_slot_load(&self, _slot_id: &SlotId, _token: SlotLoadToken) -> bool {
+        false
     }
-    fn finish_slot_reconciliation(&mut self, _slot_id: &SlotId, _generation: u64, _expected_spool: Option<&str>) {}
-    fn prepare_reconnect_assignment(&mut self, _slot_id: &SlotId, _spool_id: &str) {}
     fn subscribe(&mut self, observer: Weak<RefCell<dyn PrinterObserver>>);
     fn start(&mut self, _framework: Rc<RefCell<Framework>>) {}
     fn acknowledge_slot_consumption_saved(&mut self, slot_id: &SlotId, consumed_since_load_saved_g: f32) -> PrinterResult<()> {
@@ -531,12 +532,18 @@ pub trait PrinterDriver {
     fn pending_spool_consumption(&self) -> Vec<(String, f32)> {
         Vec::new()
     }
+    fn uses_slot_consumption_debits(&self) -> bool {
+        true
+    }
     fn acknowledge_spool_consumption(&mut self, _spool_id: &str, _grams: f32) {}
     fn query_driver_specific(&self, query: DriverSpecificQuery) -> PrinterResult<DriverSpecificQueryResult> {
         Err(PrinterError::UnsupportedCommand(format!("{query:?}")))
     }
     fn persistent_state_path(&self) -> Option<String> {
         None
+    }
+    fn alternates_persistent_state(&self) -> bool {
+        false
     }
     fn private_state_dirty(&self) -> bool {
         false
@@ -586,10 +593,22 @@ pub enum PrinterEventKind {
     SnapshotChanged { change: PrinterChange, snapshot: Box<PrinterSnapshot> },
     SlotTagScanned { slot_id: SlotId, tag_id: String, only_spool_id: bool },
     MaterialSlotPresenceChanged { changes: Vec<MaterialSlotPresenceChange> },
-    U1RfidInvalidated { slot_id: SlotId },
-    U1RfidReadFinished { slot_id: SlotId, generation: u64, tag_id: Option<String> },
-    U1RfidSettingsApplied { slot_id: SlotId, spool_id: String, previous_k: Option<f64> },
-    U1ReconnectSlot { slot_id: SlotId, generation: u64, tag_id: Option<String> },
+    /// Result of a driver's local configuration request, not a printer acknowledgement.
+    SlotConfigurationFinished {
+        slot_id: SlotId,
+        spool_id: String,
+        result: PrinterResult<SlotConfigurationOutcome>,
+    },
+}
+
+/// Identifies a particular load in a slot so delayed app work can check it is still current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotLoadToken(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotLoadContext {
+    pub token: SlotLoadToken,
+    pub prefer_staged_spool: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -597,14 +616,7 @@ pub struct MaterialSlotPresenceChange {
     pub slot_id: SlotId,
     pub change: MaterialSlotPresenceChangeKind,
     pub spool_id: Option<String>,
-    pub u1_rfid: Option<U1LoadRfid>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct U1LoadRfid {
-    pub generation: u64,
-    pub tag_id: Option<String>,
-    pub pending: bool,
+    pub load: Option<SlotLoadContext>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
