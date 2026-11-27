@@ -1,9 +1,9 @@
 use super::snapmaker_driver::{U1Channel, U1CommandChannel};
-use super::snapmaker_rfid::{RfidLoad, RfidSettingsApplied, SlotLoads};
+use super::snapmaker_rfid::{LoadAssignment, RfidLoad, RfidSettingsApplied, SlotLoads};
 use super::snapmaker_usage::{EXTRUDERS, LoadIdentity, PrintConversion, U1Session, U1Usage, print_rate, queue_debit};
 use super::{
     MaterialSlotPresenceChange, MaterialSlotPresenceChangeKind, PrintState, PrinterChange, PrinterEvent, PrinterEventKind, PrinterFilament,
-    PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotId, SlotLoadContext, SlotLoadToken, SlotState,
+    PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotId, SlotLoadToken, SlotState,
 };
 use crate::app_config::AppConfig;
 use crate::store::Store;
@@ -141,20 +141,13 @@ impl U1Runtime {
         }
     }
 
-    fn assign_from_rfid(&self, commands: &U1CommandChannel, index: usize, tag: &str, reconnect_generation: Option<u64>) {
-        let spool_id = self.store.get_spool_id_by_tag_id(tag);
-        let result = spool_id.as_deref().map(|spool_id| {
-            info!("[{}] Snapmaker U1 slot {} RFID matched spool {}", self.number, index + 1, spool_id);
-            self.configure_tagged_spool(commands, index, spool_id, reconnect_generation.is_some())
-        });
+    fn assign_linked_spool(&self, commands: &U1CommandChannel, index: usize, spool_id: String, reconnect_generation: Option<u64>) {
+        info!("[{}] Snapmaker U1 slot {} RFID matched spool {}", self.number, index + 1, spool_id);
+        let result = self.configure_tagged_spool(commands, index, &spool_id, reconnect_generation.is_some());
         if let Some(generation) = reconnect_generation {
-            self.finish_reconciliation(index, generation, spool_id.as_deref());
-        } else if spool_id.is_none() {
-            info!("[{}] Snapmaker U1 slot {} RFID {} has no linked spool", self.number, index + 1, tag);
+            self.finish_reconciliation(index, generation, Some(&spool_id));
         }
-        if let Some((spool_id, result)) = spool_id.zip(result) {
-            self.notify(PrinterEventKind::SlotConfigurationFinished { slot_id: Self::slot_id(index), spool_id, result });
-        }
+        self.notify(PrinterEventKind::SlotConfigurationFinished { slot_id: Self::slot_id(index), spool_id, result });
     }
 
     pub(super) fn snapshot(&self) -> super::PrinterSnapshot {
@@ -173,11 +166,6 @@ impl U1Runtime {
             }
         }
         self.observers.borrow_mut().retain(|observer| observer.strong_count() > 0);
-    }
-
-    fn prefer_staged_spool_on_load(&self) -> bool {
-        self.observers.borrow().iter().filter_map(Weak::upgrade)
-            .any(|observer| observer.borrow().prefer_staged_spool_on_load())
     }
 
     fn set_connected(&self, connected: bool) {
@@ -330,12 +318,12 @@ impl U1Runtime {
                             recovery[index].tag = None;
                             recovery[index].skip = Some("load removed");
                             self.slot_loads.borrow_mut().clear(index);
-                            read.select_assignment_source(true);
+                            read.cancel_assignment();
                             changes.push((index, MaterialSlotPresenceChange {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Removed,
                                 spool_id,
-                                load: None,
+                                load_token: None,
                             }));
                         } else if !was_loaded && is_loaded && armed[index] {
                             info!(
@@ -348,7 +336,7 @@ impl U1Runtime {
                                 slot_id: slot.id.clone(),
                                 change: MaterialSlotPresenceChangeKind::Inserted,
                                 spool_id: None,
-                                load: None,
+                                load_token: None,
                             }));
                             armed[index] = false;
                         }
@@ -610,10 +598,9 @@ impl U1Runtime {
             // Match the app's existing rule: only a single insertion triggers assignment.
             let mut insertions = changes.iter_mut().filter(|(_, change)| change.change == MaterialSlotPresenceChangeKind::Inserted);
             if let Some((index, change)) = insertions.next() && insertions.next().is_none() {
-                let prefer_staged_spool = self.prefer_staged_spool_on_load();
                 let token = SlotLoadToken(self.slot_loads.borrow_mut().begin(*index));
-                change.load = Some(SlotLoadContext { token, prefer_staged_spool });
-                rfid[*index].select_assignment_source(prefer_staged_spool);
+                change.load_token = Some(token);
+                rfid[*index].request_assignment();
             }
             let changes = changes.into_iter().map(|(_, change)| change).collect();
             self.notify(PrinterEventKind::MaterialSlotPresenceChanged { changes });
@@ -754,8 +741,8 @@ fn reconcile_connect_tags(
                 }
             }
             pending[index] = false;
-            if let Some(tag) = tag_id {
-                runtime.assign_from_rfid(commands, index, &tag, Some(read.generation));
+            if let Some(spool_id) = tag_id.as_deref().and_then(|tag| runtime.store.get_spool_id_by_tag_id(tag)) {
+                runtime.assign_linked_spool(commands, index, spool_id, Some(read.generation));
             } else {
                 runtime.finish_reconciliation(index, read.generation, None);
             }
@@ -919,8 +906,17 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                         }
                     }
                     for (index, read) in rfid.iter_mut().enumerate() {
-                        if let Some(tag) = read.take_assignment_tag() {
-                            runtime.assign_from_rfid(&commands, index, tag, None);
+                        let token = runtime.slot_loads.borrow().current(index);
+                        if let Some(token) = token
+                            && let Some(assignment) = read.take_assignment(|tag| runtime.store.get_spool_id_by_tag_id(tag))
+                        {
+                            match assignment {
+                                LoadAssignment::Linked(spool_id) => runtime.assign_linked_spool(&commands, index, spool_id, None),
+                                LoadAssignment::Staging => runtime.notify(PrinterEventKind::SlotStagingRequested {
+                                    slot_id: U1Runtime::slot_id(index),
+                                    token: SlotLoadToken(token),
+                                }),
+                            }
                         }
                     }
                 }

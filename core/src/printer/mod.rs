@@ -502,10 +502,6 @@ pub type PrinterRuntimePersistenceFuture = Pin<Box<dyn Future<Output = Result<()
 
 pub trait PrinterObserver {
     fn on_printer_event(&mut self, event: PrinterEvent);
-    /// App policy sampled when filament is inserted, before an automatic tag assignment.
-    fn prefer_staged_spool_on_load(&self) -> bool {
-        false
-    }
 }
 
 pub trait PrinterDriver {
@@ -593,6 +589,8 @@ pub enum PrinterEventKind {
     SnapshotChanged { change: PrinterChange, snapshot: Box<PrinterSnapshot> },
     SlotTagScanned { slot_id: SlotId, tag_id: String, only_spool_id: bool },
     MaterialSlotPresenceChanged { changes: Vec<MaterialSlotPresenceChange> },
+    /// The driver did not identify a spool; the app may assign its staged spool.
+    SlotStagingRequested { slot_id: SlotId, token: SlotLoadToken },
     /// Result of a driver's local configuration request, not a printer acknowledgement.
     SlotConfigurationFinished {
         slot_id: SlotId,
@@ -605,18 +603,13 @@ pub enum PrinterEventKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotLoadToken(u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlotLoadContext {
-    pub token: SlotLoadToken,
-    pub prefer_staged_spool: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialSlotPresenceChange {
     pub slot_id: SlotId,
     pub change: MaterialSlotPresenceChangeKind,
     pub spool_id: Option<String>,
-    pub load: Option<SlotLoadContext>,
+    /// For driver-managed assignment, this identifies the physical load. Otherwise the app handles insertion.
+    pub load_token: Option<SlotLoadToken>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

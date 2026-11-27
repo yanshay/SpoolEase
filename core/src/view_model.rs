@@ -46,7 +46,8 @@ use crate::filament_staging::StagingOrigin;
 use crate::printer::{
     self as printer_domain, DriverSpecificCommand, DriverSpecificQuery, DriverSpecificQueryResult, FilamentTemps, MaterialSlotPresenceChange,
     MaterialSlotPresenceChangeKind, PrintControlCommand, PrinterChange, PrinterCommand, PrinterEvent, PrinterEventKind, PrinterId,
-    PrinterRuntimePersistenceRequestChannel, PrinterRuntimePersistenceRequestKind, SlotAssignMode, SlotConfigurationOutcome, SlotId, manager::PrinterManager,
+    PrinterRuntimePersistenceRequestChannel, PrinterRuntimePersistenceRequestKind, SlotAssignMode, SlotConfigurationOutcome, SlotId, SlotLoadToken,
+    manager::PrinterManager,
 };
 use crate::settings::{DISPLAY_HEIGHT_PX, DISPLAY_WIDTH_PX, MAX_NUM_PRINTERS, OTA_TOML_FILENAME};
 use crate::spool_record::{FullSpoolRecord, OriginData, SpoolRecord, SpoolRecordExt};
@@ -3550,24 +3551,11 @@ impl ViewModel {
     ) {
         let mut insertions = changes.iter().filter(|change| change.change == MaterialSlotPresenceChangeKind::Inserted);
         if let Some(inserted_change) = insertions.next() && insertions.next().is_none()
-            && inserted_change.load.is_none_or(|load| {
-                view_model.borrow().printer_manager.borrow()
-                    .is_current_slot_load(&printer_id, &inserted_change.slot_id, load.token)
-            })
+            && inserted_change.load_token.is_none()
         {
             info!("Single slot {} is loading now", inserted_change.slot_id.as_str());
-            let staging_has_loaded_spool = inserted_change.load.map_or_else(
-                || view_model.borrow().has_staged_spool(),
-                |load| load.prefer_staged_spool,
-            );
-            if staging_has_loaded_spool {
-                view_model
-                    .borrow()
-                    .ui_weak
-                    .unwrap()
-                    .global::<crate::app::AppState>()
-                    .invoke_spool_loaded_when_staging_loaded();
-                Self::configure_staging_to_slot_async(view_model.clone(), printer_id.clone(), inserted_change.slot_id.clone()).await;
+            if view_model.borrow().has_staged_spool() {
+                Self::assign_staging_on_load(view_model.clone(), printer_id.clone(), inserted_change.slot_id.clone()).await;
             } else if let Some(spool_id) = &inserted_change.spool_id {
                 Self::configure_slot_with_spool_async(
                     view_model.clone(),
@@ -3608,6 +3596,11 @@ impl ViewModel {
 
     fn has_staged_spool(&self) -> bool {
         !matches!(self.filament_staging.borrow().origin(), StagingOrigin::Unloaded | StagingOrigin::Empty)
+    }
+
+    async fn assign_staging_on_load(view_model: Rc<RefCell<ViewModel>>, printer_id: PrinterId, slot_id: SlotId) {
+        view_model.borrow().ui_weak.unwrap().global::<crate::app::AppState>().invoke_spool_loaded_when_staging_loaded();
+        Self::configure_staging_to_slot_async(view_model, printer_id, slot_id).await;
     }
 
     pub fn get_spools_in_printers(&self) -> HashMap<String, String> {
@@ -3884,6 +3877,11 @@ impl ViewModel {
                 only_spool_id,
             } => self.handle_slot_tag_scanned(&printer_id, &slot_id, &tag_id, only_spool_id),
             PrinterEventKind::MaterialSlotPresenceChanged { changes } => self.handle_material_slot_presence_changed(&printer_id, changes),
+            PrinterEventKind::SlotStagingRequested { slot_id, token } => {
+                if self.has_staged_spool() {
+                    let _ = self.dispatch_async_task(AppAsyncTaskRequest::AssignStagingOnLoad { printer_id, slot_id, token });
+                }
+            }
             PrinterEventKind::SlotConfigurationFinished { slot_id, spool_id, result } => {
                 self.handle_slot_configuration_finished(&printer_id, &slot_id, &spool_id, result);
             }
@@ -4111,10 +4109,6 @@ impl ViewModel {
 impl printer_domain::PrinterObserver for ViewModel {
     fn on_printer_event(&mut self, event: PrinterEvent) {
         self.handle_printer_event(event);
-    }
-
-    fn prefer_staged_spool_on_load(&self) -> bool {
-        self.has_staged_spool()
     }
 }
 
@@ -5294,6 +5288,7 @@ enum AppAsyncTaskRequest {
         printer_id: PrinterId,
         changes: Vec<MaterialSlotPresenceChange>,
     },
+    AssignStagingOnLoad { printer_id: PrinterId, slot_id: SlotId, token: SlotLoadToken },
     ImportDefinitionTagToInventory {
         tag_definition_type: String,
         tag_definition_info: String,
@@ -5347,6 +5342,15 @@ pub async fn app_async_task(view_model: Rc<RefCell<ViewModel>>) {
             } => ViewModel::configure_slot_with_spool_async(view_model.clone(), printer_id, slot_id, spool_id, only_spool_id).await,
             AppAsyncTaskRequest::HandleMaterialSlotPresenceChanged { printer_id, changes } => {
                 ViewModel::handle_material_slot_presence_changed_async(view_model.clone(), printer_id, changes).await
+            }
+            AppAsyncTaskRequest::AssignStagingOnLoad { printer_id, slot_id, token } => {
+                let use_staging = {
+                    let vm = view_model.borrow();
+                    vm.has_staged_spool() && vm.printer_manager.borrow().is_current_slot_load(&printer_id, &slot_id, token)
+                };
+                if use_staging {
+                    ViewModel::assign_staging_on_load(view_model.clone(), printer_id, slot_id).await;
+                }
             }
             AppAsyncTaskRequest::ImportDefinitionTagToInventory {
                 tag_definition_type,

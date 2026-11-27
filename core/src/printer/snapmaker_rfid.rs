@@ -50,7 +50,11 @@ impl SlotLoads {
     }
 
     pub fn is_current(&self, index: usize, token: u64) -> bool {
-        self.current[index] == Some(token)
+        self.current(index) == Some(token)
+    }
+
+    pub fn current(&self, index: usize) -> Option<u64> {
+        self.current[index]
     }
 
     pub fn clear(&mut self, index: usize) {
@@ -71,8 +75,14 @@ pub(super) struct RfidLoad {
     detecting: bool,
     pub complete: bool,
     pub tag_id: Option<String>,
-    assign_from_tag: bool,
+    assignment_pending: bool,
     ambiguous: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LoadAssignment<T> {
+    Linked(T),
+    Staging,
 }
 
 impl RfidLoad {
@@ -85,7 +95,7 @@ impl RfidLoad {
             self.detecting = false;
             self.complete = false;
             self.tag_id = None;
-            self.assign_from_tag = false;
+            self.assignment_pending = false;
             self.ambiguous = false;
             return false;
         }
@@ -97,7 +107,7 @@ impl RfidLoad {
             self.detecting = false;
             self.complete = false;
             self.tag_id = None;
-            self.assign_from_tag = false;
+            self.assignment_pending = false;
         }
         if self.active {
             if state == Some(1) && self.detector_state != Some(1) {
@@ -117,21 +127,27 @@ impl RfidLoad {
         invalidated
     }
 
-    pub fn select_assignment_source(&mut self, prefer_staged_spool: bool) {
-        self.assign_from_tag = self.active && !prefer_staged_spool;
+    pub fn request_assignment(&mut self) {
+        self.assignment_pending = true;
     }
 
-    pub fn take_assignment_tag(&mut self) -> Option<&str> {
-        if !self.complete || !self.assign_from_tag {
+    pub fn cancel_assignment(&mut self) {
+        self.assignment_pending = false;
+    }
+
+    pub fn take_assignment<T>(&mut self, lookup: impl FnOnce(&str) -> Option<T>) -> Option<LoadAssignment<T>> {
+        if !self.assignment_pending || (self.active && self.detector_state == Some(1)) {
             return None;
         }
-        self.assign_from_tag = false;
-        self.tag_id.as_deref()
+        self.cancel_assignment();
+        // Only use a read known to belong to this load, not the reader's cached tag.
+        let linked = if self.complete { self.tag_id.as_deref().and_then(lookup) } else { None };
+        Some(linked.map_or(LoadAssignment::Staging, LoadAssignment::Linked))
     }
 
     pub fn reset(&mut self) {
         self.active = false;
-        self.assign_from_tag = false;
+        self.cancel_assignment();
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -140,6 +156,10 @@ impl RfidLoad {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn linked(tag: &str) -> Option<String> {
+        Some(tag.into())
+    }
 
     #[test]
     fn rfid_write_captures_k_before_merge_even_if_reset_arrives_with_it() {
@@ -228,12 +248,12 @@ mod tests {
         let mut load = RfidLoad::default();
         load.update(true, Some(false), Some(0), false, Some("0012E3DF".into()));
         load.update(false, Some(true), Some(1), false, Some("0012E3DF".into()));
-        load.select_assignment_source(false);
-        assert!(load.take_assignment_tag().is_none());
+        load.request_assignment();
+        assert!(load.take_assignment(linked).is_none());
         load.update(false, Some(true), Some(0), false, Some("0012E3DF".into()));
         assert_eq!(load.tag_id.as_deref(), Some("0012E3DF"));
-        assert_eq!(load.take_assignment_tag(), Some("0012E3DF"));
-        assert!(load.take_assignment_tag().is_none());
+        assert_eq!(load.take_assignment(linked), Some(LoadAssignment::Linked("0012E3DF".into())));
+        assert!(load.take_assignment(linked).is_none());
     }
 
     #[test]
@@ -241,36 +261,64 @@ mod tests {
         let mut load = RfidLoad::default();
         load.update(true, Some(false), Some(0), false, None);
         load.update(false, Some(true), Some(1), false, None);
-        load.select_assignment_source(false);
+        load.request_assignment();
         load.update(false, Some(false), Some(1), false, None);
         load.update(false, Some(false), Some(0), true, Some("REMOVED".into()));
-        assert!(load.take_assignment_tag().is_none());
+        assert!(load.take_assignment(linked).is_none());
         load.update(false, Some(false), Some(1), false, None);
         load.update(false, Some(true), Some(1), false, None);
-        load.select_assignment_source(false);
+        load.request_assignment();
+        assert!(load.take_assignment(linked).is_none());
         load.update(false, Some(true), Some(0), true, Some("OLD".into()));
         assert!(!load.complete && load.tag_id.is_none());
-        assert!(load.take_assignment_tag().is_none());
+        assert_eq!(load.take_assignment(linked), Some(LoadAssignment::Staging));
         load.update(false, Some(true), Some(1), false, None);
         load.update(false, Some(true), Some(0), true, Some("NEW".into()));
-        assert_eq!(load.take_assignment_tag(), Some("NEW"));
+        assert!(load.take_assignment(linked).is_none());
     }
 
     #[test]
-    fn staged_spool_wins_whether_tag_finishes_before_or_after_load() {
+    fn linked_tag_wins_whether_the_read_finishes_before_or_after_preload() {
         for read_finishes_first in [false, true] {
             let mut load = RfidLoad::default();
             load.update(true, Some(false), Some(0), false, None);
             load.update(false, Some(true), Some(1), false, None);
             if !read_finishes_first {
-                load.select_assignment_source(true);
+                load.request_assignment();
+                assert!(load.take_assignment(linked).is_none());
             }
             load.update(false, Some(true), Some(0), true, Some("TAG-B".into()));
             if read_finishes_first {
-                load.select_assignment_source(true);
+                load.request_assignment();
             }
-            assert_eq!(load.tag_id.as_deref(), Some("TAG-B"));
-            assert!(load.take_assignment_tag().is_none());
+            let assignment = load.take_assignment(|tag| (tag == "TAG-B").then_some("spool-b"));
+            assert_eq!(assignment, Some(LoadAssignment::Linked("spool-b")));
+            assert!(load.take_assignment(linked).is_none());
+        }
+    }
+
+    #[test]
+    fn unlinked_or_unreadable_tag_falls_back_to_staging_when_the_read_finishes() {
+        for tag in [Some("UNLINKED".into()), None] {
+            let mut load = RfidLoad::default();
+            load.update(true, Some(false), Some(0), false, None);
+            load.update(false, Some(true), Some(1), false, None);
+            load.request_assignment();
+            assert!(load.take_assignment(|_| None::<String>).is_none());
+            load.update(false, Some(true), Some(0), true, tag);
+            assert_eq!(load.take_assignment(|_| None::<String>), Some(LoadAssignment::Staging));
+            assert!(load.take_assignment(linked).is_none());
+        }
+    }
+
+    #[test]
+    fn idle_or_unavailable_reader_falls_back_without_using_a_cached_tag() {
+        for state in [Some(0), None] {
+            let mut load = RfidLoad::default();
+            load.update(true, Some(false), state, false, Some("OLD".into()));
+            load.update(false, Some(true), state, false, Some("OLD".into()));
+            load.request_assignment();
+            assert_eq!(load.take_assignment(linked), Some(LoadAssignment::Staging));
         }
     }
 
@@ -280,10 +328,10 @@ mod tests {
         load.update(true, Some(false), Some(0), false, None);
         load.update(false, Some(true), Some(1), false, None);
         load.update(false, Some(true), Some(0), true, Some("TAG".into()));
-        assert!(load.take_assignment_tag().is_none());
-        load.select_assignment_source(false);
-        assert_eq!(load.take_assignment_tag(), Some("TAG"));
-        assert!(load.take_assignment_tag().is_none());
+        assert!(load.take_assignment(linked).is_none());
+        load.request_assignment();
+        assert_eq!(load.take_assignment(linked), Some(LoadAssignment::Linked("TAG".into())));
+        assert!(load.take_assignment(linked).is_none());
     }
 
     #[test]
@@ -309,12 +357,12 @@ mod tests {
         let mut load = RfidLoad::default();
         load.update(true, Some(false), Some(0), false, None);
         load.update(false, Some(true), Some(1), false, None);
-        load.select_assignment_source(false);
+        load.request_assignment();
         let generation = load.generation;
 
         load.reset();
         assert_ne!(load.generation, generation);
         load.update(true, Some(true), Some(0), true, Some("TAG".into()));
-        assert!(load.take_assignment_tag().is_none());
+        assert!(load.take_assignment(linked).is_none());
     }
 }
