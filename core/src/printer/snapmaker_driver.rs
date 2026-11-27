@@ -360,6 +360,7 @@ impl PrinterDriver for SnapmakerU1PrinterDriver {
         self.task_started = true;
         if let Err(err) = spawner.spawn_heap(snapmaker_u1_comm_task(
             framework,
+            self.runtime.clone(),
             self.config.clone(),
             self.printer_number,
             name.clone(),

@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use super::{
     snapmaker_driver::{U1Channel, U1CommandChannel},
-    snapmaker_state::U1Message,
+    snapmaker_state::{U1Message, U1Runtime},
     snapmaker_usage::U1Session,
 };
 use crate::app_config::SnapmakerU1PrinterConfig;
@@ -116,12 +116,16 @@ impl RetryLog {
 
 pub(super) async fn snapmaker_u1_comm_task(
     framework: Rc<RefCell<Framework>>,
+    runtime: Rc<U1Runtime>,
     config: SnapmakerU1PrinterConfig,
     number: usize,
     name: String,
     channel: Rc<U1Channel>,
     commands: Rc<U1CommandChannel>,
 ) {
+    // Don't fill the status queue while saved usage is still being restored.
+    runtime.restore_finished.wait().await;
+    drop(runtime);
     Framework::wait_for_wifi(&framework).await;
     let Some(serial) = config.serial.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         term_error!("[{}] Snapmaker U1 {:?} Error: serial is missing", number, name);

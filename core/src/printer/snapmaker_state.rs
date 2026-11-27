@@ -739,7 +739,6 @@ fn reconcile_connect_tags(runtime: &U1Runtime, current: &Value, rfid: &[RfidLoad
 }
 
 pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: Rc<U1Channel>, commands: Rc<U1CommandChannel>) {
-    runtime.restore_finished.wait().await;
     let mut current = Value::Object(Map::new());
     let mut initialized = false;
     let mut last_eventtime = None;
