@@ -111,6 +111,7 @@ export component ControlPanelBase inherits HorizontalLayout {
                     width: parent.width;
                     height: parent.height;
                     pushed: quick-weight-touch.pressed;
+                    background: @linear-gradient(45deg, #268DFF  0%, #C2CDF6 100%);
                 }
 
                 // Keep the scale's flash visible above the button background.
@@ -125,7 +126,14 @@ export component ControlPanelBase inherits HorizontalLayout {
                     source: @image-url("img/save-weight.svg");
                     width: 24px;
                     height: 24px;
-                    x: parent.width - 30px; // weight-text.x + weight-text.width + 10px;
+                    x: 4px; 
+                }
+
+                Image {
+                    source: @image-url("img/save-weight.svg");
+                    width: 24px;
+                    height: 24px;
+                    x: parent.width - 28px; // weight-text.x + weight-text.width + 10px;
                 }
 
                 // Extend the hit target without resizing the visible button or its row.
