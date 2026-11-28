@@ -3,8 +3,8 @@
 // does, inspect the generated ensure_instantiated code and stack usage.
 // See https://github.com/slint-ui/slint/issues/14817
 import { MyText, MyButton, MyMultiAreaButton, ButtonArea, ButtonType, WizardButtons, Title } from "framework/widgets.slint";
-import { AppBackend, AppState, ControlState, SpoolStagingState, SpoolScaleState, StagingOperationsPage, StoragePlacementKind, UiSpoolRecordDisplay } from "app.slint";
-import { SpoolDisplay } from "spool-display.slint";
+import { AppBackend, AppState, ControlState, SpoolStagingState, StagingOperationsPage, StoragePlacementKind, UiSpoolRecordDisplay } from "app.slint";
+import { MultiColorTitle, SpoolDisplay } from "spool-display.slint";
 import { Utils } from "utils.slint";
 import { ScaleWeightDisplay, LabeledText } from "app-widgets.slint";
 import { UpdateWeightPage } from "common-operations.slint";
@@ -18,7 +18,6 @@ enum UnlinkSelection {
 }
 
 component SpoolDisplayStep inherits Rectangle {
-    callback more-clicked();
     in property <UiSpoolRecordDisplay> spool-display;
     VerticalLayout {
 
@@ -26,44 +25,32 @@ component SpoolDisplayStep inherits Rectangle {
             spool-display: root.spool-display;
         }
 
-        HorizontalLayout {
-            height: 56px;
-            if AppState.spool-scale-state != SpoolScaleState.NotAvailable: MyButton {
-                enabled: AppState.can-quick-weight();
-                text: "Quick Weigh";
-                clicked => {
-                    AppBackend.set-spool-weight(spool-display.spool-record.id, AppState.spool-scale-weight, -1, false);
-                }
+        WizardButtons {
+            back-enabled: true;
+            next-placeholder: true;
+            cancel-text: "Close";
+            back-clicked => {
+                AppState.staging-operation-page = StagingOperationsPage.OperationSelection;
             }
-
-            if AppState.spool-scale-state == SpoolScaleState.NotAvailable: MyButton {
-                text: "Configure Slot";
-                clicked => {
-                    AppState.control-state = ControlState.TraySelect;
-                }
-            }
-
-            MyButton {
-                text: "More...";
-                clicked => {
-                    AppState.staging-operation-page = StagingOperationsPage.OperationSelection;
-                }
-            }
-
-            MyButton {
-                text: "Close";
-                clicked => {
-                    AppState.prompt-select-tray();
-                }
+            cancel-clicked => {
+                AppState.prompt-select-tray();
             }
         }
     }
 }
 
 component OperationSelectionStep inherits Rectangle {
-    width:480px;
-    height:320px;
     background: white;
+
+    pure function spool-title() -> string {
+        let spool = AppState.spool-staging-info.spool-record;
+        return "\{spool.id}."
+            + (spool.brand == "" ? "" : " \{spool.brand}")
+            + (spool.material-type == "" ? "" : " \{spool.material-type}")
+            + (spool.material-subtype == "" ? "" : " \{spool.material-subtype}")
+            + (spool.color-name == "" ? "" : " \{spool.color-name}");
+    }
+
     pure function linked-tag-count() -> int {
         return AppBackend.spool-tag-count(AppState.spool-staging-info.spool-record.id);
     }
@@ -83,8 +70,11 @@ component OperationSelectionStep inherits Rectangle {
     }
 
     VerticalLayout {
-        Title {
-            text: "Please Select Staging Operation";
+        MultiColorTitle {
+            text: spool-title();
+            colors: AppState.spool-staging-info.colors;
+            fallback-color: AppState.spool-staging-info.color;
+            left-align-overflow: true;
         }
 
         GridLayout {
@@ -168,13 +158,15 @@ component OperationSelectionStep inherits Rectangle {
             }
         }
 
-        HorizontalLayout {
-            MyButton {
-                height: 56px;
-                text: "Close";
-                clicked => {
-                    AppState.control-state = ControlState.Ready;
-                }
+        WizardButtons {
+            next-text: "Spool Details";
+            next-enabled: true;
+            cancel-text: "Close";
+            next-clicked => {
+                AppState.staging-operation-page = StagingOperationsPage.SpoolDisplay;
+            }
+            cancel-clicked => {
+                AppState.control-state = ControlState.Ready;
             }
         }
     }
@@ -613,7 +605,10 @@ export component StagingOperations {
     if AppState.staging-operation-page == StagingOperationsPage.SpoolDisplay: SpoolDisplayStep {
         spool-display: spool-display;
     }
-    if AppState.staging-operation-page == StagingOperationsPage.OperationSelection: OperationSelectionStep { }
+    if AppState.staging-operation-page == StagingOperationsPage.OperationSelection: OperationSelectionStep {
+        width: parent.width;
+        height: parent.height;
+    }
     if AppState.staging-operation-page == StagingOperationsPage.UnlinkSelection: UnlinkSelectionStep { }
     if AppState.staging-operation-page == StagingOperationsPage.MarkEmptyConfirm: MarkEmptyConfirmStep { }
     if AppState.staging-operation-page == StagingOperationsPage.UpdateWeight: UpdateWeightPage {

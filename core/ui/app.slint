@@ -740,7 +740,12 @@ export global AppState {
     }
 
     public function staging-selected() {
-        self.staging-operation-page = StagingOperationsPage.SpoolDisplay;
+        if self.spool-staging-state == SpoolStagingState.Empty {
+            self.clear_tag_scanned();
+            self.staging-operation-page = StagingOperationsPage.SelectSpoolToLoad;
+        } else {
+            self.staging-operation-page = StagingOperationsPage.OperationSelection;
+        }
         self.control-state = ControlState.StagingSelected;
     }
 

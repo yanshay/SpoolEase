@@ -34,6 +34,7 @@ export component MultiColorTitle inherits Rectangle {
     in property <[color]> colors;
     in property <color> fallback-color: green.brighter(1.0);
     in property <TextHorizontalAlignment> horizontal-alignment: center;
+    in property <bool> left-align-overflow: false;
     height: 40px;
     border-color: black;
     border-width: 1px;
@@ -57,10 +58,12 @@ export component MultiColorTitle inherits Rectangle {
 
             Text {
                 x: -index * root.stripe-width;
-                width: root.width;
+                // Keep the full line's width when it overflows, and let the stripe clip it.
+                width: root.left-align-overflow ? max(root.width, self.preferred-width) : root.width;
                 height: root.height;
                 vertical-alignment: center;
                 horizontal-alignment: root.horizontal-alignment;
+                max-lines: root.left-align-overflow ? 1 : 0;
                 text: root.text;
                 color: Utils.contrasting_color(stripe-color);
                 font-size: 20px;
@@ -72,11 +75,14 @@ export component MultiColorTitle inherits Rectangle {
         width: parent.width;
         height: parent.height;
         background: fallback-color;
+        clip: root.left-align-overflow;
         Text {
-            width: parent.width;
+            x: 0px;
+            width: root.left-align-overflow ? max(parent.width, self.preferred-width) : parent.width;
             height: parent.height;
             vertical-alignment: center;
             horizontal-alignment: root.horizontal-alignment;
+            max-lines: root.left-align-overflow ? 1 : 0;
             text: root.text;
             color: Utils.contrasting_color(parent.background);
             font-size: 20px;

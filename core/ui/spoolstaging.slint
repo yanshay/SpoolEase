@@ -1,5 +1,5 @@
 import { MyText, MyButton } from "framework/widgets.slint";
-import { AppState, AppConsts, AppBackend, SpoolStagingState, ControlState, SpoolScaleState, StagingOperationsPage } from "app.slint";
+import { AppState, AppConsts, SpoolStagingState } from "app.slint";
 import { Utils } from "utils.slint"; 
 import { FrameworkState } from "framework/framework.slint";
 
@@ -187,10 +187,6 @@ export component SpoolStaging inherits Rectangle {
         height: parent.height;
         clicked => {
             AppState.staging-selected();
-            if AppState.spool-staging-state == SpoolStagingState.Empty {
-                AppState.clear_tag_scanned();
-                AppState.staging-operation-page = StagingOperationsPage.SelectSpoolToLoad;
-            }
         }
     }
 }
