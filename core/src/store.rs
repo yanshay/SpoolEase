@@ -24,8 +24,8 @@ use framework::{
 
 use crate::{
     bambu::calibration::KInfo,
-    csvdb::{CsvDb, CsvDbCompactionConfig, CsvDbError},
-    spools_storage::{StorageConfig, TagLocationRecord},
+    csvdb::{CsvDb, CsvDbCompactionConfig, CsvDbError, CsvRecordInfo},
+    spools_storage::{ManagedLocation, StorageConfig, StorageOccupancy, TagLocationRecord},
     utils::hash_string_list,
     view_model::ViewModel,
 };
@@ -596,6 +596,48 @@ impl Store {
             return Some(current_rec.data.clone());
         }
         None
+    }
+
+    pub fn storage_occupancy(&self, config: &StorageConfig, spool_id: &str) -> Option<StorageOccupancy> {
+        let records = self.spools_db.get()?.records.borrow();
+        Self::storage_occupancy_from_records(config, &records, spool_id)
+    }
+
+    fn storage_occupancy_from_records(
+        config: &StorageConfig,
+        records: &HashMap<String, CsvRecordInfo<SpoolRecord>>,
+        spool_id: &str,
+    ) -> Option<StorageOccupancy> {
+        let staged = &records.get(spool_id)?.data;
+        if staged.spools_count > 1 {
+            return None;
+        }
+        let mut occupancy = StorageOccupancy::default();
+        // Placement can return the staged spool to its recorded spot. Only
+        // other spools count toward actual occupancy.
+        for record in records.values().map(|record| &record.data).filter(|record| record.id != spool_id) {
+            occupancy.add(config, &record.actual_location, &record.assigned_location, record.spools_count);
+        }
+        occupancy.reserve_staged_assignment(config, &staged.assigned_location);
+        Some(occupancy)
+    }
+
+    pub async fn place_in_suggested_storage(&self, spool_id: &str, location: ManagedLocation) -> Result<Option<SpoolRecord>, StoreError> {
+        let spools_db = self.spools_db.get().ok_or(StoreError::NoCsvDb)?;
+        // The spool tag index isn't affected: this updates only actual_location.
+        spools_db
+            .insert_checked(|records| {
+                let config = self.storage_config.borrow();
+                let occupancy = Self::storage_occupancy_from_records(&config, records, spool_id)?;
+                if !occupancy.is_free(&config, location) {
+                    return None;
+                }
+                let mut spool = records.get(spool_id)?.data.clone();
+                spool.actual_location = location.encode();
+                Some(spool)
+            })
+            .await
+            .context(CsvDbSnafu)
     }
 
     pub fn get_spool_csv_by_id(&self, id: &str) -> Option<String> {

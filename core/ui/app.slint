@@ -1,5 +1,4 @@
 import { FrameworkState, OtaState } from "framework/framework.slint";
-import { SelectorOption } from "framework/widgets.slint";
 import { SelectorOptionsList } from "framework/widgets.slint";
 // Types
 
@@ -113,11 +112,28 @@ export struct UiSlotDisplay {
 export struct Location {
   rack: int,
   rack-name: string,    
+  free-text: string,
   bay: int,
   shelf: int,
   position: int,
   container: int,
   }
+
+export struct StorageRackOption {
+    id: int,
+    name: string,
+    can-find: bool,
+}
+
+export struct StoragePicker {
+    racks: [StorageRackOption],
+    can-find-anywhere: bool,
+}
+
+export struct StorageSuggestion {
+    location: string,
+    has-alternative: bool,
+}
 
 export struct ScrollPill {
     text: string,
@@ -216,8 +232,10 @@ export global AppBackend {
     callback ota-update-firmware(product: string, train: string);
     callback encode-location-tag();
     callback update-actual-location(spool-id: string, location: string, message: string);
-    pure callback storage-rack-count() -> int;
-    pure callback get-storage-rack-options() -> [SelectorOption];
+    callback get-storage-picker(spool-id: string) -> StoragePicker;
+    callback suggest-storage-location(spool-id: string, rack-id: int) -> StorageSuggestion;
+    callback suggest-another-storage-location(spool-id: string) -> StorageSuggestion;
+    callback confirm-suggested-storage-location(spool-id: string, location: string) -> bool;
     pure callback storage-available-bays(rack-id: int) -> int;
     pure callback storage-available-shelves(rack-id: int, bay: int) -> int;
     pure callback storage-available-positions(rack-id: int, bay: int, shelf: int) -> int;
@@ -261,7 +279,6 @@ export enum StagingOperationsPage {
   OperationSelection,
   UnlinkSelection,
   UpdateWeight,
-  PlaceSpoolInAssignedLocation,
   PickSpoolFromActualLocation,
   SelectSpoolToLoad,
   ManualStorageRack,
@@ -271,6 +288,12 @@ export enum StagingOperationsPage {
   ManualStorageContainer,
   ManualStorageComplete,
   MarkEmptyConfirm
+}
+
+export enum StoragePlacementKind {
+    Manual,
+    Assigned,
+    Suggested,
 }
 
 export struct Firmwares {
@@ -353,6 +376,10 @@ export global AppState {
 
     in-out property <StagingOperationsPage> staging-operation-page: StagingOperationsPage.OperationSelection;
     in-out property <StagingOperationsPage> prev-staging-operation-page: StagingOperationsPage.OperationSelection;
+    in-out property <StoragePicker> storage-picker;
+    in-out property <StoragePlacementKind> storage-placement-kind: StoragePlacementKind.Manual;
+    in-out property <StorageSuggestion> storage-suggestion;
+    in-out property <bool> storage-saving: false;
     in-out property <int> manual-storage-rack-id: 0;
     in-out property <string> manual-storage-rack-name: "";
     in-out property <int> manual-storage-bay: 0;
@@ -736,9 +763,66 @@ export global AppState {
         self.manual-storage-container = 0;
     }
 
-    public function manual-storage-start() {
+    public function storage-start() {
         self.manual-storage-reset();
+        self.storage-placement-kind = StoragePlacementKind.Manual;
+        self.storage-suggestion = { };
+        self.storage-saving = false;
+        self.storage-picker = AppBackend.get-storage-picker(self.spool-staging-info.spool-record.id);
         self.staging-operation-page = StagingOperationsPage.ManualStorageRack;
+    }
+
+    public function storage-select-assigned() {
+        self.storage-placement-kind = StoragePlacementKind.Assigned;
+        self.staging-operation-page = StagingOperationsPage.ManualStorageComplete;
+    }
+
+    public function storage-find(rack-id: int) {
+        let suggestion = AppBackend.suggest-storage-location(self.spool-staging-info.spool-record.id, rack-id);
+        if suggestion.location == "" {
+            self.storage-start();
+            self.show-message-box("Storage Notice", "No free spot found", "", StatusType.Normal, -1);
+        } else {
+            self.storage-suggestion = suggestion;
+            self.storage-placement-kind = StoragePlacementKind.Suggested;
+            self.staging-operation-page = StagingOperationsPage.ManualStorageComplete;
+        }
+    }
+
+    public function storage-pick-another() {
+        let suggestion = AppBackend.suggest-another-storage-location(self.spool-staging-info.spool-record.id);
+        if suggestion.location == "" {
+            self.storage-suggestion.has-alternative = false;
+            self.show-message-box("Storage Notice", "No other free spot found", "", StatusType.Normal, -1);
+        } else {
+            self.storage-suggestion = suggestion;
+        }
+    }
+
+    public function storage-confirm-suggestion() {
+        if !self.storage-saving {
+            self.storage-saving = AppBackend.confirm-suggested-storage-location(
+                self.spool-staging-info.spool-record.id, self.storage-suggestion.location);
+            if !self.storage-saving {
+                self.show-message-box("Storage Notice", "Couldn't save the location", "", StatusType.Error, -1);
+            }
+        }
+    }
+
+    public function storage-suggestion-finished(spool-id: string, location: string, error-text: string) {
+        if self.control-state != ControlState.StagingSelected
+            || self.staging-operation-page != StagingOperationsPage.ManualStorageComplete
+            || self.storage-placement-kind != StoragePlacementKind.Suggested
+            || self.spool-staging-info.spool-record.id != spool-id
+            || self.storage-suggestion.location != location {
+            return;
+        }
+        self.storage-saving = false;
+        if error-text == "" {
+            self.control-state = ControlState.Ready;
+        } else {
+            self.show-message-box("Storage Notice", error-text, "", StatusType.Error, -1);
+        }
     }
 
     pure public function manual-storage-location-display() -> string {
@@ -836,8 +920,7 @@ export global AppState {
     }
 
     public function manual-storage-back-to-rack() {
-        self.manual-storage-reset();
-        self.staging-operation-page = StagingOperationsPage.ManualStorageRack;
+        self.storage-start();
     }
 
     public function manual-storage-back-to-bay() {

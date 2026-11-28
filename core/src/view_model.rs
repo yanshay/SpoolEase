@@ -17,7 +17,7 @@ use embassy_time::{Duration, Timer, with_timeout};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::asynchronous::LfnBuffer;
 use esp_hal::gpio::AnyPin;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use ndef_rs::NdefMessage;
 use serde::{Deserialize, Serialize};
 use shared::settings::{
@@ -52,6 +52,7 @@ use crate::printer::{
 use crate::settings::{DISPLAY_HEIGHT_PX, DISPLAY_WIDTH_PX, MAX_NUM_PRINTERS, OTA_TOML_FILENAME};
 use crate::spool_record::{FullSpoolRecord, OriginData, SpoolRecord, SpoolRecordExt};
 use crate::spool_scale::{self, ScaleSource, ScaleStatus, ScaleWeight, SpoolScaleObserver};
+use crate::spools_storage::ManagedLocation;
 use crate::ssdp::{SSDPPubSubChannel, ssdp_task};
 use crate::store::{BackupMeta, FileMeta, Store, StoreObserver, store_safe_time_now};
 
@@ -203,6 +204,7 @@ pub struct ViewModel {
     pub app_ota_request_channel: Rc<AppOtaRequestChannel>,
     pub scale_version: Option<String>,
     control_panel_pills: RefCell<HashMap<ControlPanelPillId, crate::app::ScrollPill>>,
+    storage_search: RefCell<StorageSearchSession>,
 }
 
 pub trait StoreBackupPlaintextSink {
@@ -319,6 +321,13 @@ enum StorageRackValue {
     Shelves,
     Positions,
     Containers,
+}
+
+#[derive(Default)]
+struct StorageSearchSession {
+    spool_id: String,
+    rack: Option<i32>,
+    shown: HashSet<ManagedLocation>,
 }
 
 impl ViewModel {
@@ -541,6 +550,7 @@ impl ViewModel {
             app_ota_request_channel: Rc::new(AppOtaRequestChannel::new()),
             scale_version: None,
             control_panel_pills: RefCell::new(HashMap::new()),
+            storage_search: RefCell::default(),
         };
         let view_model_rc = Rc::new(RefCell::new(view_model));
 
@@ -1424,13 +1434,32 @@ impl ViewModel {
         self.ui_weak
             .unwrap()
             .global::<crate::app::AppBackend>()
-            .on_storage_rack_count(move || moved_view_model.borrow().ui_storage_rack_count());
+            .on_get_storage_picker(move |spool_id| moved_view_model.borrow().ui_get_storage_picker(&spool_id));
 
         let moved_view_model = self.view_model.as_ref().unwrap().clone();
         self.ui_weak
             .unwrap()
             .global::<crate::app::AppBackend>()
-            .on_get_storage_rack_options(move || moved_view_model.borrow().ui_get_storage_rack_options());
+            .on_suggest_storage_location(move |spool_id, rack_id| {
+                moved_view_model.borrow().ui_suggest_storage_location(&spool_id, rack_id)
+            });
+
+        let moved_view_model = self.view_model.as_ref().unwrap().clone();
+        self.ui_weak
+            .unwrap()
+            .global::<crate::app::AppBackend>()
+            .on_suggest_another_storage_location(move |spool_id| moved_view_model.borrow().ui_suggest_another_storage_location(&spool_id));
+
+        let moved_view_model = self.view_model.as_ref().unwrap().clone();
+        self.ui_weak
+            .unwrap()
+            .global::<crate::app::AppBackend>()
+            .on_confirm_suggested_storage_location(move |spool_id, location| {
+                moved_view_model
+                    .borrow()
+                    .dispatch_async_task(AppAsyncTaskRequest::ConfirmSuggestedStorage { spool_id: spool_id.into(), location: location.into() })
+                    .is_ok()
+            });
 
         let moved_view_model = self.view_model.as_ref().unwrap().clone();
         self.ui_weak
@@ -2158,43 +2187,56 @@ impl ViewModel {
         }
     }
 
-    fn ui_storage_rack_count(&self) -> i32 {
-        self.store
-            .storage_config
-            .borrow()
-            .rack_config
-            .keys()
-            .filter(|rack_id| rack_id.parse::<i32>().is_ok())
-            .count() as i32
+    fn ui_get_storage_picker(&self, spool_id: &str) -> crate::app::StoragePicker {
+        let config = self.store.storage_config.borrow();
+        let mut racks = config.racks().collect::<Vec<_>>();
+        racks.sort_unstable_by_key(|(id, _)| *id);
+        let occupancy = self.store.storage_occupancy(&config, spool_id);
+        let excluded = HashSet::new();
+        let can_find = |scope| occupancy.as_ref().is_some_and(|occupancy| occupancy.find(&config, scope, &excluded).is_some());
+        // Keep the compact picker to six tiles; automatic placement can still use any rack.
+        let visible: Vec<_> = racks
+            .into_iter()
+            .take(6)
+            .map(|(id, rack)| crate::app::StorageRackOption { id, name: rack.name.to_shared_string(), can_find: can_find(Some(id)) })
+            .collect();
+        crate::app::StoragePicker {
+            can_find_anywhere: visible.iter().any(|rack| rack.can_find) || can_find(None),
+            racks: slint::ModelRc::new(slint::VecModel::from(visible)),
+        }
     }
 
-    fn ui_get_storage_rack_options(&self) -> slint::ModelRc<crate::app::SelectorOption> {
-        let mut racks = {
-            let storage_config = self.store.storage_config.borrow();
-            storage_config
-                .rack_config
-                .iter()
-                .filter_map(|(rack_id_str, rack)| rack_id_str.parse::<i32>().ok().map(|rack_id| (rack_id, rack.name.clone())))
-                .collect::<Vec<_>>()
+    fn ui_suggest_storage_location(&self, spool_id: &str, rack_id: i32) -> crate::app::StorageSuggestion {
+        *self.storage_search.borrow_mut() = StorageSearchSession {
+            spool_id: spool_id.to_string(),
+            rack: (rack_id > 0).then_some(rack_id),
+            shown: HashSet::new(),
         };
+        self.ui_suggest_another_storage_location(spool_id)
+    }
 
-        racks.sort_by_key(|(rack_id, _)| *rack_id);
-
-        slint::ModelRc::new(slint::VecModel::from(
-            racks
-                .into_iter()
-                .map(|(rack_id, name)| crate::app::SelectorOption {
-                    id: rack_id,
-                    text: name.to_shared_string(),
-                })
-                .collect::<Vec<_>>(),
-        ))
+    fn ui_suggest_another_storage_location(&self, spool_id: &str) -> crate::app::StorageSuggestion {
+        let search = &mut *self.storage_search.borrow_mut();
+        if search.spool_id != spool_id {
+            return crate::app::StorageSuggestion::default();
+        }
+        let config = self.store.storage_config.borrow();
+        let Some(occupancy) = self.store.storage_occupancy(&config, spool_id) else {
+            return crate::app::StorageSuggestion::default();
+        };
+        let Some(location) = occupancy.find(&config, search.rack, &search.shown) else {
+            return crate::app::StorageSuggestion::default();
+        };
+        search.shown.insert(location);
+        crate::app::StorageSuggestion {
+            location: location.encode().into(),
+            has_alternative: occupancy.find(&config, search.rack, &search.shown).is_some(),
+        }
     }
 
     fn ui_storage_rack_value(&self, rack_id: i32, field: StorageRackValue) -> i32 {
-        let rack_id_str = rack_id.to_string();
         let storage_config = self.store.storage_config.borrow();
-        if let Some(rack) = storage_config.rack_config.get(&rack_id_str) {
+        if let Some(rack) = storage_config.rack(rack_id) {
             match field {
                 StorageRackValue::Bays => rack.num_bays,
                 StorageRackValue::Shelves => rack.num_shelves,
@@ -2240,6 +2282,8 @@ impl ViewModel {
                             location.rack = value;
                             if let Some(rack) = self.store.storage_config.borrow().rack_config.get(value_str) {
                                 location.rack_name = rack.name.to_shared_string();
+                            } else {
+                                location.rack_name = value_str.into();
                             }
                         }
                         "B" => location.bay = value,
@@ -2250,6 +2294,8 @@ impl ViewModel {
                     }
                 }
             }
+        } else {
+            location.free_text = location_str.strip_prefix('@').unwrap_or(location_str).into();
         }
         location
     }
@@ -3265,23 +3311,45 @@ impl ViewModel {
         }
     }
 
+    async fn confirm_suggested_storage(view_model: Rc<RefCell<ViewModel>>, spool_id: String, location: String) {
+        let saved = if let Some(location) = ManagedLocation::parse(&location) {
+            let store = view_model.borrow().store.clone();
+            store.place_in_suggested_storage(&spool_id, location).await
+        } else {
+            Ok(None)
+        };
+        let vm = view_model.borrow();
+        let error = match saved {
+            Ok(Some(spool)) => {
+                vm.refresh_staging_spool(spool);
+                vm.message_box("Storage Notice", "Updated Spool's Actual Location", "", crate::app::StatusType::Success, -1);
+                ""
+            }
+            Ok(None) => "This location is no longer available",
+            Err(err) => {
+                error!("Failed to save suggested storage location for spool {spool_id}: {err}");
+                "Couldn't save the location"
+            }
+        };
+        vm.ui_weak.unwrap().global::<crate::app::AppState>().invoke_storage_suggestion_finished(
+            spool_id.into(), location.into(), error.into(),
+        );
+    }
+
+    fn refresh_staging_spool(&self, spool: SpoolRecord) {
+        let is_staged = self.filament_staging.borrow().spool_rec().is_some_and(|staged| staged.id == spool.id);
+        if is_staged {
+            self.filament_staging.borrow_mut().update_spool_rec_keep_rest(spool);
+            self.display_filament_staging(false);
+        }
+    }
+
     async fn update_spool_rec_async(view_model: Rc<RefCell<ViewModel>>, spool_rec: Box<SpoolRecord>, message_box: Option<MessageBox>) {
         let store = view_model.borrow().store.clone();
         match store.update_spool(*spool_rec.clone(), None).await {
             Ok(_) => {
-                // Check if need to update staging, and do if needed
                 let view_model_borrow = view_model.borrow();
-                let need_replace_staging = if let Some(staging_spool_rec) = view_model_borrow.filament_staging.borrow().spool_rec() {
-                    staging_spool_rec.id == spool_rec.id
-                } else {
-                    false
-                };
-                if need_replace_staging {
-                    {
-                        view_model_borrow.filament_staging.borrow_mut().update_spool_rec_keep_rest(*spool_rec);
-                    }
-                    view_model_borrow.display_filament_staging(false);
-                }
+                view_model_borrow.refresh_staging_spool(*spool_rec);
                 if let Some(message_box) = message_box {
                     view_model_borrow.message_box(
                         &message_box.title,
@@ -5279,6 +5347,7 @@ enum AppAsyncTaskRequest {
         spool_rec: Box<SpoolRecord>,
         message_box: Option<MessageBox>,
     },
+    ConfirmSuggestedStorage { spool_id: String, location: String },
     ConfigureSlotWithSpool {
         printer_id: PrinterId,
         slot_id: SlotId,
@@ -5334,6 +5403,9 @@ pub async fn app_async_task(view_model: Rc<RefCell<ViewModel>>) {
             } => ViewModel::set_spool_weight_async(view_model.clone(), spool_id, weight_current, weight_new, final_step, from_button).await,
             AppAsyncTaskRequest::UpdateSpoolRec { spool_rec, message_box } => {
                 ViewModel::update_spool_rec_async(view_model.clone(), spool_rec, message_box).await
+            }
+            AppAsyncTaskRequest::ConfirmSuggestedStorage { spool_id, location } => {
+                ViewModel::confirm_suggested_storage(view_model.clone(), spool_id, location).await;
             }
             AppAsyncTaskRequest::ConfigureSlotWithSpool {
                 printer_id,

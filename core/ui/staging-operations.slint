@@ -2,8 +2,8 @@
 // components. Extending this screen may cause a stack-overflow panic; if it
 // does, inspect the generated ensure_instantiated code and stack usage.
 // See https://github.com/slint-ui/slint/issues/14817
-import { MyText, MyButton, ButtonType, WizardButtons, Title, Selector } from "framework/widgets.slint";
-import { AppBackend, AppState, ControlState, SpoolStagingState, SpoolScaleState, StagingOperationsPage, UiSpoolRecordDisplay } from "app.slint";
+import { MyText, MyButton, MyMultiAreaButton, ButtonArea, ButtonType, WizardButtons, Title } from "framework/widgets.slint";
+import { AppBackend, AppState, ControlState, SpoolStagingState, SpoolScaleState, StagingOperationsPage, StoragePlacementKind, UiSpoolRecordDisplay } from "app.slint";
 import { SpoolDisplay } from "spool-display.slint";
 import { Utils } from "utils.slint";
 import { ScaleWeightDisplay, LabeledText } from "app-widgets.slint";
@@ -99,19 +99,19 @@ component OperationSelectionStep inherits Rectangle {
                 }
 
                 MyButton {
+                    enabled: AppState.can-quick-weight();
+                    text: "Quick Weigh";
+                    clicked => {
+                        AppBackend.set-spool-weight(AppState.spool-staging-info.spool-record.id, AppState.spool-scale-weight, -1, false);
+                    }
+                }
+
+                MyButton {
                     enabled: AppState.spool-staging-state != SpoolStagingState.Empty && AppState.is-scale-usable-now();
                     text: "Advanced Weigh";
                     clicked => {
                         AppState.prev-staging-operation-page = AppState.staging-operation-page;
                         AppState.staging-operation-page = StagingOperationsPage.UpdateWeight;
-                    }
-                }
-
-                MyButton {
-                    text: "Clear Staging";
-                    clicked => {
-                        AppBackend.clear-staging();
-                        AppState.control-state = ControlState.Ready;
                     }
                 }
             }
@@ -145,23 +145,10 @@ component OperationSelectionStep inherits Rectangle {
 
             Row {
                 MyButton {
-                    visible: true;
-                    enabled: AppState.spool-staging-info.spool-record.actual-location != "" || AppState.spool-staging-info.spool-record.assigned-location != "";
-                    text: AppState.spool-staging-info.spool-record.actual-location != "" ? "Pick from Storage" : "Place in Assigned Spot";
+                    enabled: AppState.spool-staging-info.spool-record.actual-location != "";
+                    text: "Pick from Storage";
                     clicked => {
-                        if (AppState.spool-staging-info.spool-record.actual-location != "") {
-                            AppState.staging-operation-page = StagingOperationsPage.PickSpoolFromActualLocation;
-                        } else {
-                            AppState.staging-operation-page = StagingOperationsPage.PlaceSpoolInAssignedLocation;
-                        }
-                    }
-                }
-
-                MyButton {
-                    enabled: AppState.spool-staging-info.spool-record.actual-location == "" && AppBackend.storage-rack-count() > 0;
-                    text: "Select Actual\nLocation";
-                    clicked => {
-                        AppState.manual-storage-start();
+                        AppState.staging-operation-page = StagingOperationsPage.PickSpoolFromActualLocation;
                     }
                 }
 
@@ -169,6 +156,13 @@ component OperationSelectionStep inherits Rectangle {
                     text: "Mark Empty";
                     clicked => {
                         AppState.staging-operation-page = StagingOperationsPage.MarkEmptyConfirm;
+                    }
+                }
+
+                MyButton {
+                    text: "Place in Storage";
+                    clicked => {
+                        AppState.storage-start();
                     }
                 }
             }
@@ -302,23 +296,28 @@ component MarkEmptyConfirmStep inherits Rectangle {
     }
 }
 
-component PlacePickSpool inherits Rectangle {
-    // width: 480px;
-    // height: 320px;
+component StorageLocationStep inherits Rectangle {
     background: white;
     in property <UiSpoolRecordDisplay> spool-display;
 
     property <string> brand: spool-display.spool-record.brand == "" ? "" : "\{spool-display.spool-record.brand} ";
     property <string> material-subtype: spool-display.spool-record.material-subtype == "" ? "" : " \{spool-display.spool-record.material_subtype}";
     property <string> color-name: spool-display.spool-record.color-name == "" ? "" : " \{spool-display.spool-record.color-name}";
-    property <bool> pick: AppState.staging-operation-page == StagingOperationsPage.PickSpoolFromActualLocation; // else it is place spool
+    property <bool> pick: AppState.staging-operation-page == StagingOperationsPage.PickSpoolFromActualLocation;
+    property <bool> assigned: !pick && AppState.storage-placement-kind == StoragePlacementKind.Assigned;
+    property <bool> suggested: !pick && AppState.storage-placement-kind == StoragePlacementKind.Suggested;
+    property <bool> saving: suggested && AppState.storage-saving;
+    property <string> destination: pick ? AppState.spool-staging-info.spool-record.actual-location
+        : assigned ? AppState.spool-staging-info.spool-record.assigned-location
+        : suggested ? AppState.storage-suggestion.location
+        : AppState.manual-storage-location-str();
     VerticalLayout {
         alignment: space-between;
 
         VerticalLayout {
             spacing: 10px;
             Title {
-                text: pick ? "Pick Spool \{spool-display.spool-record.id} From Actual Location" : "Place Spool \{spool-display.spool-record.id} in Assigned Location";
+                text: pick ? "Pick Spool \{spool-display.spool-record.id} From Storage" : "Place Spool \{spool-display.spool-record.id} in Storage";
             }
 
             VerticalLayout {
@@ -332,29 +331,44 @@ component PlacePickSpool inherits Rectangle {
                 }
 
                 MyText {
-                    text: pick ? "Spool's Actual Location" : "Spool's Assigned Location";
+                    text: pick ? "Spool's Actual Location" : assigned ? "Assigned Location" : suggested ? "Free Spot Found" : "Selected Storage Location";
                 }
 
                 LocationDisplay {
-                    location: pick ? AppBackend.location-str-to-location(spool-display.spool-record.actual-location) : AppBackend.location-str-to-location(spool-display.spool-record.assigned-location);
+                    location: AppBackend.location-str-to-location(root.destination);
+                    show-pick-another: root.suggested;
+                    pick-another-enabled: !root.saving && AppState.storage-suggestion.has-alternative;
+                    pick-another => { AppState.storage-pick-another(); }
                 }
             }
         }
 
         WizardButtons {
-            next-text: pick ? "Spool Picked" : "Spool Placed";
-            next-enabled: true;
-            back-enabled: true;
+            next-text: pick ? "Spool Picked" : suggested || assigned ? "Spool Placed" : "Place Here";
+            next-enabled: !saving && destination != "";
+            back-enabled: !saving;
+            cancel-enabled: !saving;
             next-clicked => {
                 if pick {
                     AppBackend.update-actual-location(AppState.spool-staging-info.spool-record.id, "", "Cleared Spool's Actual Location");
+                    AppState.control-state = ControlState.Ready;
+                } else if assigned {
+                    AppBackend.update-actual-location(AppState.spool-staging-info.spool-record.id, destination, "Updated Spool's Actual Location\nto its Assigned Location");
+                    AppState.control-state = ControlState.Ready;
+                } else if suggested {
+                    AppState.storage-confirm-suggestion();
                 } else {
-                    AppBackend.update-actual-location(AppState.spool-staging-info.spool-record.id, AppState.spool-staging-info.spool-record.assigned-location, "Updated Spool's Actual Location\nto its Assigned Location");
+                    AppState.manual-storage-place-here();
                 }
-                AppState.control-state = ControlState.Ready;
             }
             back-clicked => {
-                AppState.staging-operation-page = StagingOperationsPage.OperationSelection;
+                if pick {
+                    AppState.staging-operation-page = StagingOperationsPage.OperationSelection;
+                } else if assigned || suggested {
+                    AppState.storage-start();
+                } else {
+                    AppState.manual-storage-back-from-complete();
+                }
             }
             cancel-clicked => {
                 AppState.control-state = ControlState.Ready;
@@ -363,31 +377,64 @@ component PlacePickSpool inherits Rectangle {
     }
 }
 
-component ManualStorageRackStep inherits Rectangle {
+component StorageRackStep inherits Rectangle {
     background: white;
+    property <length> button-height: 55px;
+    property <int> columns: AppState.storage-picker.racks.length > 3 ? 2 : 1;
+
     VerticalLayout {
-        Selector {
-            vertical-stretch: 1;
-            selector-title: "Select Storage Rack";
-            options-list: AppBackend.get-storage-rack-options();
-            selected(text, pos-in-list, id) => {
-                AppState.manual-storage-reset();
-                AppState.manual-storage-rack-id = id;
-                AppState.manual-storage-rack-name = text;
-                AppState.manual-storage-after-rack();
+        Title { text: "Place in Storge"; }
+
+        MyMultiAreaButton {
+            height: root.button-height;
+            areas: [
+                { label: "Use Assigned Spot", enabled: AppState.spool-staging-info.spool-record.assigned-location != "" },
+                { label: "Free Spot Anywhere", enabled: AppState.storage-picker.can-find-anywhere },
+            ];
+            area-clicked(index) => {
+                if index == 0 { AppState.storage-select-assigned(); }
+                else { AppState.storage-find(0); }
             }
         }
 
+        Rectangle { height: 4px; }
+
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 3 * root.button-height;
+
+            for rack[index] in AppState.storage-picker.racks: MyMultiAreaButton {
+                property <bool> compact: root.columns == 2;
+                property <ButtonArea> browse-area: { label: rack.name };
+                property <ButtonArea> find-area: compact
+                    ? { label: "Find", fixed-width: 64px, enabled: rack.can-find }
+                    // : { label: "Find Free Spot", horizontal-padding: 12px, enabled: rack.can-find };
+                    : { label: "Find Free Spot", fixed-width: parent.width/3+1px, enabled: rack.can-find };
+                areas: [browse-area, find-area];
+                width: self.compact ? (parent.width - 8px) / 2 : parent.width;
+                height: root.button-height;
+                x: mod(index, root.columns) * (self.width + 8px);
+                y: floor(index / root.columns) * self.height;
+                area-clicked(area) => {
+                    if area == 0 {
+                        AppState.manual-storage-reset();
+                        AppState.manual-storage-rack-id = rack.id;
+                        AppState.manual-storage-rack-name = rack.name;
+                        AppState.manual-storage-after-rack();
+                    } else {
+                        AppState.storage-find(rack.id);
+                    }
+                }
+            }
+        }
+
+        // Rectangle { height: 6px; }
+
         WizardButtons {
-            next-text: "Place Here";
-            next-enabled: false;
             back-enabled: true;
-            back-clicked => {
-                AppState.staging-operation-page = StagingOperationsPage.OperationSelection;
-            }
-            cancel-clicked => {
-                AppState.control-state = ControlState.Ready;
-            }
+            next-placeholder: true;
+            back-clicked => { AppState.staging-operation-page = StagingOperationsPage.OperationSelection; }
+            cancel-clicked => { AppState.control-state = ControlState.Ready; }
         }
     }
 }
@@ -527,59 +574,6 @@ component ManualStorageNumberStep inherits Rectangle {
     }
 }
 
-component ManualStorageCompleteStep inherits Rectangle {
-    background: white;
-    in property <UiSpoolRecordDisplay> spool-display;
-    property <string> brand: spool-display.spool-record.brand == "" ? "" : "\{spool-display.spool-record.brand} ";
-    property <string> material-subtype: spool-display.spool-record.material-subtype == "" ? "" : " \{spool-display.spool-record.material_subtype}";
-    property <string> color-name: spool-display.spool-record.color-name == "" ? "" : " \{spool-display.spool-record.color-name}";
-
-    VerticalLayout {
-        alignment: space-between;
-
-        VerticalLayout {
-            spacing: 10px;
-            Title {
-                text: "Place Spool \{spool-display.spool-record.id} in Storage";
-            }
-
-            VerticalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 10px;
-                MyText {
-                    vertical-stretch: 1;
-                    horizontal-alignment: center;
-                    text: "\{brand}\{spool-display.spool-record.material-type}\{material-subtype}\{color-name}";
-                }
-
-                MyText {
-                    text: "Selected Storage Location";
-                }
-
-                LocationDisplay {
-                    location: AppBackend.location-str-to-location(AppState.manual-storage-location-str());
-                }
-            }
-        }
-
-        WizardButtons {
-            next-text: "Place Here";
-            next-enabled: AppState.manual-storage-rack-id != 0;
-            back-enabled: true;
-            next-clicked => {
-                AppState.manual-storage-place-here();
-            }
-            back-clicked => {
-                AppState.manual-storage-back-from-complete();
-            }
-            cancel-clicked => {
-                AppState.control-state = ControlState.Ready;
-            }
-        }
-    }
-}
-
 component SelectSpoolToLoadStep inherits Rectangle {
     // width: 480px;
     // height: 320px;
@@ -635,10 +629,10 @@ export component StagingOperations {
             AppState.staging-operation-page = AppState.prev-staging-operation-page;
         }
     }
-    if AppState.staging-operation-page == StagingOperationsPage.PlaceSpoolInAssignedLocation || AppState.staging-operation-page == StagingOperationsPage.PickSpoolFromActualLocation: PlacePickSpool {
+    if AppState.staging-operation-page == StagingOperationsPage.ManualStorageComplete || AppState.staging-operation-page == StagingOperationsPage.PickSpoolFromActualLocation: StorageLocationStep {
         spool-display: spool-display;
     }
-    if AppState.staging-operation-page == StagingOperationsPage.ManualStorageRack: ManualStorageRackStep { }
+    if AppState.staging-operation-page == StagingOperationsPage.ManualStorageRack: StorageRackStep { }
     if AppState.staging-operation-page == StagingOperationsPage.ManualStorageBay
         || AppState.staging-operation-page == StagingOperationsPage.ManualStorageShelf
         || AppState.staging-operation-page == StagingOperationsPage.ManualStoragePosition
@@ -682,9 +676,6 @@ export component StagingOperations {
                 AppState.manual-storage-back-to-position();
             }
         }
-    }
-    if AppState.staging-operation-page == StagingOperationsPage.ManualStorageComplete: ManualStorageCompleteStep {
-        spool-display: spool-display;
     }
     if AppState.staging-operation-page == StagingOperationsPage.SelectSpoolToLoad: SelectSpoolToLoadStep { }
 }

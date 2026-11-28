@@ -740,6 +740,27 @@ where
 
     pub async fn insert(&self, record: T) -> Result<bool, CsvDbError> {
         let _operation_guard = self.operation_lock.lock().await;
+        self.insert_locked(record).await
+    }
+
+    // Choose the update under the same lock as the write, so it can depend on
+    // other records without an inventory edit slipping in before the write.
+    pub async fn insert_checked(
+        &self,
+        choose_record: impl FnOnce(&HashMap<String, CsvRecordInfo<T>>) -> Option<T>,
+    ) -> Result<Option<T>, CsvDbError>
+    where
+        T: Clone,
+    {
+        let _operation_guard = self.operation_lock.lock().await;
+        let record = choose_record(&self.records.borrow());
+        if let Some(record) = &record {
+            self.insert_locked(record.clone()).await?;
+        }
+        Ok(record)
+    }
+
+    async fn insert_locked(&self, record: T) -> Result<bool, CsvDbError> {
         let (already_exist, prev_offset, prev_length) = if let Some(v) = self.records.borrow().get(record.id()) {
             if v.data == record {
                 return Ok(false);

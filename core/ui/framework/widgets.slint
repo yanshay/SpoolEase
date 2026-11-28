@@ -11,6 +11,26 @@ export enum ButtonType {
   RadioButton,
 }
 
+global ButtonStyle {
+    out property <brush> standard: @linear-gradient(20deg, #3559E0 0%, #c2cdf6 100%);
+    out property <brush> disabled: @linear-gradient(20deg, #5C5C5C 0%, #CFCFCF 100%);
+    out property <color> label-color: black;
+    out property <color> disabled-label-color: #666666;
+    out property <color> disabled-segment-label-color: #909090;
+    out property <length> label-size: 20px;
+    out property <color> border-color: black;
+    out property <length> border-width: 1px;
+    out property <length> pressed-border-width: 3px;
+}
+
+// Keep the border separate: the Slint software renderer doesn't draw a
+// gradient and border on the same rectangle.
+component ButtonOutline inherits Rectangle {
+    in property <bool> pressed;
+    border-color: ButtonStyle.border-color;
+    border-width: pressed ? ButtonStyle.pressed-border-width : ButtonStyle.border-width;
+}
+
 export component MyButton inherits Rectangle {
     callback pressed;
     callback released;
@@ -21,19 +41,19 @@ export component MyButton inherits Rectangle {
     in-out property <bool> pushed: false;
     in property <color> pushed-background: lightgreen;
     in property <color> released-background: white;
-    in property <color> text-color: black; 
+    in property <color> text-color: ButtonStyle.label-color;
     in property <TextHorizontalAlignment> horizontal-alignment: center;
     callback clicked;
-    background: (type == ButtonType.Standard) ? (enabled ? @linear-gradient(20deg, #3559E0 0%, #c2cdf6 100%) : @linear-gradient(20deg, #5C5C5C 0%, #CFCFCF 100%)) : ((enabled && area.pressed) || pushed ? pushed-background : released-background);
+    background: type == ButtonType.Standard ? (enabled ? ButtonStyle.standard : ButtonStyle.disabled) : ((enabled && area.pressed) || pushed ? pushed-background : released-background);
     Text {
         x: text-padding;
         width: parent.width - text-padding * 2;
         horizontal-alignment: root.horizontal-alignment;
         text: root.text;
-        font-size: 20px;
+        font-size: ButtonStyle.label-size;
         font-weight: 400 + (enabled && area.pressed && type == ButtonType.Standard ? 500 : 0);
         wrap: word-wrap;
-        color: enabled ? text-color : #666666;
+        color: enabled ? text-color : ButtonStyle.disabled-label-color;
     }
 
     area := TouchArea {
@@ -56,12 +76,83 @@ export component MyButton inherits Rectangle {
         }
     }
 
-    Rectangle {
-        // to add the border - slint software renderer doen't do gradents with border
+    ButtonOutline {
         width: root.width;
         height: root.height;
-        border-color: black;
-        border-width: 1px + ((enabled && area.pressed) || pushed ? 2px : 0px);
+        pressed: (enabled && area.pressed) || pushed;
+    }
+}
+
+export struct ButtonArea {
+    label: string,
+    enabled: bool = true,
+    fixed-width: length = 0px,
+    horizontal-padding: length = -1px,
+}
+
+export component MyMultiAreaButton inherits Rectangle {
+    in property <[ButtonArea]> areas;
+    callback area-clicked(int);
+    background: ButtonStyle.standard;
+
+    HorizontalLayout {
+        for segment[index] in root.areas: Rectangle {
+            // Fixed width wins. Otherwise size to the label plus padding, or
+            // share the remaining space if no padding was specified.
+            property <bool> size-to-text: segment.fixed-width <= 0px && segment.horizontal-padding >= 0px;
+            property <length> segment-width: size-to-text
+                ? ceil(measure.preferred-width / 1px) * 1px + 2 * segment.horizontal-padding
+                : segment.fixed-width;
+            property <bool> has-width: size-to-text || segment.fixed-width > 0px;
+            min-width: has-width ? segment-width : 0px;
+            max-width: has-width ? segment-width : 10000px;
+            preferred-width: self.min-width;
+            horizontal-stretch: has-width ? 0 : 1;
+
+            measure := Text {
+                visible: false;
+                text: segment.label;
+                font-size: ButtonStyle.label-size;
+                wrap: no-wrap;
+            }
+
+            if index > 0: Rectangle {
+                x: 0px;
+                y: round((parent.height - self.height) / 2 / 1px) * 1px;
+                width: 2px;
+                height: min(parent.height, round((parent.height + ButtonStyle.label-size) / 2 / 1px) * 1px) - 4px;
+                background: ButtonStyle.border-color;
+            }
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: segment.label;
+                font-size: ButtonStyle.label-size;
+                color: segment.enabled ? ButtonStyle.label-color : ButtonStyle.disabled-segment-label-color;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+
+            touch := TouchArea {
+                enabled: segment.enabled;
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.area-clicked(index); }
+            }
+
+            if touch.pressed && touch.has-hover: ButtonOutline {
+                width: parent.width;
+                height: parent.height;
+                pressed: true;
+            }
+        }
+    }
+
+    ButtonOutline {
+        width: root.width;
+        height: root.height;
     }
 }
 
@@ -463,6 +554,7 @@ export component WizardButtons inherits HorizontalLayout {
     callback back-clicked;
     callback cancel-clicked;
     in-out property <string> next-text: "";
+    in property <bool> next-placeholder: false;
     in-out property <string> cancel-text: "";
     in-out property <bool> back-enabled: false;
     in-out property <bool> next-enabled: false;
@@ -479,8 +571,8 @@ export component WizardButtons inherits HorizontalLayout {
     }
 
     MyButton {
-        text: next-text == "" ? (last-page ? "✓ Finish" : "Next ▶") : next-text;
-        enabled: next-enabled;
+        text: next-placeholder ? "" : next-text == "" ? (last-page ? "✓ Finish" : "Next ▶") : next-text;
+        enabled: next-enabled && !next-placeholder;
         clicked => {
             next-clicked();
         }

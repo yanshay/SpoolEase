@@ -1,4 +1,4 @@
-import { MyText } from "framework/widgets.slint";
+import { MyButton, MyText } from "framework/widgets.slint";
 import { Location } from "app.slint";
 
 component FramedText inherits Rectangle {
@@ -12,6 +12,7 @@ component FramedText inherits Rectangle {
     in property <length> inner-border-bottom-right-radius;
     in property <color> inner-background;
     in property <string> text;
+    in property <length> text-size: 20px;
 
     Rectangle {
         x: border-width-l;
@@ -25,6 +26,7 @@ component FramedText inherits Rectangle {
         background: inner-background;
         txt := MyText {
             text: text;
+            font-size: root.text-size;
         }
     }
 }
@@ -35,7 +37,12 @@ export component LocationDisplay inherits Rectangle {
     height: 120px;
     background: white;
     in property <color> borders-color: skyblue;
-    in property <length> min-part-width: (460px-8px*3)/4;
+    in property <bool> show-pick-another;
+    in property <bool> pick-another-enabled;
+    callback pick-another();
+    property <int> max-parts: show-pick-another && location.bay != 0 && location.shelf != 0 && location.position != 0 && location.container != 0 ? 5 : 4;
+    in property <length> min-part-width: (460px - 8px * (max-parts - 1)) / max-parts;
+    property <length> caption-size: max-parts == 5 ? 18px : 20px;
 
     VerticalLayout {
         VerticalLayout {
@@ -46,7 +53,13 @@ export component LocationDisplay inherits Rectangle {
                 height: 40px;
                 border-radius: self.height / 2;
                 MyText {
-                    text: "Rack: \{location.rack-name}";
+                    x: 6px;
+                    width: parent.width - 12px;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    text: location.free-text != "" ? location.free-text : "Rack: \{location.rack-name}";
                 }
             }
 
@@ -54,9 +67,10 @@ export component LocationDisplay inherits Rectangle {
                 alignment: center;
                 spacing: 8px;
                 if location.bay != 0: bay := VerticalLayout {
-                    min-width: min-part-width;
+                    width: min-part-width;
                     FramedText {
                         text: "Bay";
+                        text-size: root.caption-size;
                         background: borders-color;
                         inner-background: white;
                         border-width-l: 5px;
@@ -79,9 +93,10 @@ export component LocationDisplay inherits Rectangle {
                 }
 
                 if location.shelf != 0: shelf := VerticalLayout {
-                    min-width: min-part-width;
+                    width: min-part-width;
                     FramedText {
                         text: "Shelf";
+                        text-size: root.caption-size;
                         background: borders-color;
                         inner-background: white;
                         border-width-l: 1px;
@@ -104,9 +119,10 @@ export component LocationDisplay inherits Rectangle {
                 }
 
                 if location.position != 0: position := VerticalLayout {
-                    min-width: min-part-width;
+                    width: min-part-width;
                     FramedText {
                         text: "Position";
+                        text-size: root.caption-size;
                         background: borders-color;
                         inner-background: white;
                         border-width-l: 1px;
@@ -154,9 +170,10 @@ export component LocationDisplay inherits Rectangle {
                 }
 
                 if location.container != 0: container := VerticalLayout {
-                    min-width: min-part-width;
+                    width: min-part-width;
                     FramedText {
                         text: "Container";
+                        text-size: root.caption-size;
                         background: borders-color;
                         inner-background: white;
                         border-width-l: 1px;
@@ -180,6 +197,13 @@ export component LocationDisplay inherits Rectangle {
                         inner-border-bottom-right-radius: self.inner-border-bottom-left-radius ;
                         border-bottom-right-radius: self.inner-border-bottom-left-radius + 1px;
                     }
+                }
+
+                if root.show-pick-another: MyButton {
+                    width: root.min-part-width;
+                    text: "Pick\nAnother";
+                    enabled: root.pick-another-enabled;
+                    clicked => { root.pick-another(); }
                 }
             }
         }
