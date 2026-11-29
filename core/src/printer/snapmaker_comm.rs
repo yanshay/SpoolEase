@@ -34,7 +34,7 @@ const SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"printer.objects.sub
 const IDENTITY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"machine.system_info"}"#;
 const MAX_FRAME: usize = 32768;
 
-async fn discover(framework: &Rc<RefCell<Framework>>, serial: &str, number: usize, name: &str) -> Option<Ipv4Addr> {
+async fn discover(framework: &Rc<RefCell<Framework>>, serial: &str, number: usize, name: &str) -> Option<(Ipv4Addr, Option<String>)> {
     if let Err(err) = framework.borrow_mut().start_mdns_service() {
         term_error!("[{}] Snapmaker U1 {:?} Error: could not start mDNS: {:?}", number, name, err);
         return None;
@@ -68,14 +68,15 @@ async fn discover(framework: &Rc<RefCell<Framework>>, serial: &str, number: usiz
             continue;
         }
         if let Some(ip) = service.addresses.first() {
+            let discovered_name = service.txt_value("device_name").map(str::trim).filter(|name| !name.is_empty());
             term_info!(
                 "[{}] Snapmaker U1 {:?}: discovered printer {} at {}",
                 number,
                 name,
-                service.txt_value("device_name").unwrap_or("Snapmaker U1"),
+                discovered_name.unwrap_or(name),
                 ip
             );
-            return Some(*ip);
+            return Some((*ip, discovered_name.map(str::to_string)));
         }
     }
 }
@@ -119,7 +120,7 @@ pub(super) async fn snapmaker_u1_comm_task(
     runtime: Rc<U1Runtime>,
     config: SnapmakerU1PrinterConfig,
     number: usize,
-    name: String,
+    mut name: String,
     channel: Rc<U1Channel>,
     commands: Rc<U1CommandChannel>,
 ) {
@@ -143,11 +144,15 @@ pub(super) async fn snapmaker_u1_comm_task(
     loop {
         Framework::wait_for_wifi(&framework).await;
         if ip.is_none() {
-            ip = discover(&framework, serial, number, &name).await;
-            if ip.is_none() {
+            let Some((address, discovered_name)) = discover(&framework, serial, number, &name).await else {
                 Timer::after_secs(5).await;
                 continue;
+            };
+            if let Some(discovered_name) = discovered_name {
+                name = discovered_name;
+                channel.send(U1Message::DiscoveredName(name.clone())).await;
             }
+            ip = Some(address);
             failing_since = None;
         }
         let address = ip.unwrap();

@@ -850,6 +850,12 @@ impl ViewModel {
                     }
                     let snapshot = self.printer_manager.borrow().snapshot_at(manager_index).unwrap();
                     let capabilities = self.printer_manager.borrow().capabilities_at(manager_index).unwrap_or_default();
+                    let selector_name = printer_config
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&snapshot.native_id);
                     available_printers.push(crate::app::Printer {
                         id: printer_id.0.to_shared_string(),
                         can_assign_slot: capabilities.material_slot_assign,
@@ -857,7 +863,7 @@ impl ViewModel {
                         can_clear_slot: capabilities.material_slot_clear,
                         can_unassign_slot: capabilities.material_slot_unassign_spool,
                         connected: false,
-                        name: snapshot.name.to_shared_string(),
+                        name: selector_name.to_shared_string(),
                         kind: crate::app::UiPrinterKind::Unknown,
                     });
                 }

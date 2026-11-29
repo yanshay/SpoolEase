@@ -24,6 +24,7 @@ use framework::info;
 use serde_json::{Map, Value, json};
 
 pub(super) enum U1Message {
+    DiscoveredName(alloc::string::String),
     Reset,
     KlipperReset,
     Initial(Value, Option<f64>, Option<U1Session>),
@@ -795,6 +796,10 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
             }
         };
         match message {
+            U1Message::DiscoveredName(name) => {
+                // Only the live status name changes; the Console's selector label is independent.
+                runtime.state.update(false, |snapshot| snapshot.name = name);
+            }
             reset @ (U1Message::Reset | U1Message::KlipperReset) => {
                 #[cfg(feature = "u1_consumption_logs")]
                 {

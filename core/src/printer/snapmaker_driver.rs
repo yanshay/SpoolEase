@@ -54,7 +54,7 @@ impl SnapmakerU1PrinterDriver {
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or("Snapmaker U1")
+            .unwrap_or("Unknown")
             .to_string();
         let slots = (0..4)
             .map(|index| MaterialSlotSnapshot {
@@ -68,7 +68,7 @@ impl SnapmakerU1PrinterDriver {
         let snapshot = PrinterSnapshot {
             id: id.clone(),
             kind: PrinterDriverKind::SnapmakerU1,
-            native_id: config.serial.as_deref().unwrap_or_default().trim().to_string(),
+            native_id: serial.to_string(),
             name,
             connected: false,
             num_extruders: 4,
