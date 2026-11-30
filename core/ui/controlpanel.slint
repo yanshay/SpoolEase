@@ -19,6 +19,8 @@ export component ControlPanelBase inherits HorizontalLayout {
     callback timeout-clicked2;
     callback manual-clicked2;
     in-out property <int> button1-timeout: 0;
+    in property <int> button1-keep-open-seconds: 0;
+    in property <bool> button1-hold-open: false;
     changed button1-timeout => {
         if button1-timeout > 0 {
             button1-timer-count = button1-timeout;
@@ -40,6 +42,8 @@ export component ControlPanelBase inherits HorizontalLayout {
         triggered() => {
             if button1-timer-count > 1 {
                 button1-timer-count -= 1;
+            } else if button1-keep-open-seconds > 0 || button1-hold-open {
+                button1-timer-count = 0;
             } else {
                 timeout-clicked1();
                 clicked1();
@@ -194,7 +198,7 @@ export component ControlPanelBase inherits HorizontalLayout {
 
     if button1-text != "": MyButton {
         width: button-width;
-        text: button1-text + ((button1-timeout != 0) ? "\n(\{button1-timer_count})" : "");
+        text: button1-text + ((button1-timeout != 0 && !button1-hold-open) ? "\n(\{max(button1-timer-count, button1-keep-open-seconds)})" : "");
         clicked => {
             // Note: Don't add code here since it won't run on the case of timeout triggering a press
             manual-clicked1();
@@ -352,10 +356,43 @@ export component Reading inherits OperationBase {
 }
 
 export component PostAction inherits ControlPanelBase {
-    message-lines: [AppState.user-message];
+    property <bool> showing-scan-result: AppState.user-message == AppState.tag-scanned-message;
+    property <int> auto-weigh-seconds: showing-scan-result ? AppState.auto-weigh-feedback.seconds-left : 0;
+    property <bool> auto-weigh-triggered: showing-scan-result && AppState.auto-weigh-feedback.triggered;
+    property <bool> auto-weigh-active: auto-weigh-seconds > 0 || auto-weigh-triggered;
+    property <int> scan-result-generation: AppState.scan-result-generation;
+
+    message-lines: [AppState.user-message,
+        auto-weigh-triggered ? "Auto Weigh triggered" : auto-weigh-seconds > 0 ? "Auto Weigh available: \{auto-weigh-seconds} s" : ""];
     message-type: AppState.user-message-type;
     button1-text: "Ok";
     button1-timeout: 10;
+    button1-keep-open-seconds: auto-weigh-seconds;
+    button1-hold-open: auto-weigh-triggered;
+
+    changed scan-result-generation => {
+        self.button1-timer-count = self.button1-timeout;
+    }
+
+    changed auto-weigh-active => {
+        if !root.auto-weigh-active && root.showing-scan-result && self.button1-timer-count == 0 {
+            root.clicked1();
+        }
+    }
+
+    Timer {
+        interval: 200ms;
+        running: auto-weigh-active;
+        triggered => {
+            AppState.auto-weigh-feedback = AppBackend.auto-weigh-feedback();
+        }
+    }
+
+    manual-clicked1 => {
+        if showing-scan-result {
+            AppBackend.cancel-auto-weigh();
+        }
+    }
     clicked1 => {
         AppState.control-state = ControlState.Ready;
         AppState.stop-highlight();

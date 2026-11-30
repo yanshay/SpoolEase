@@ -84,6 +84,7 @@ export component AppSettings inherits Settings {
             text: "Calibrate Scale";
             enabled: AppState.local-scale-configured || AppState.remote-scale-configured;
             clicked => {
+                AppBackend.cancel-auto-weigh();
                 root.state = AppSettingsState.ScaleCalibration;
             }
         }

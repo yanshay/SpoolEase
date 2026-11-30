@@ -42,6 +42,7 @@ const API_TOKENS_CONFIG_KEY: &str = "api_tokens";
 const DEVICE_CERTIFICATE_CONFIG_KEY: &str = "device_certificate";
 const BACKUP_CONFIG_KEY: &str = "backup_config";
 const BACKUP_STATUS_KEY: &str = "backup_status";
+const FEATURE_SETTINGS_KEY: &str = "feature_settings";
 
 pub const API_TOKEN_NAME_MAX_LEN: usize = 32;
 const API_TOKEN_PREFIX: &str = "spe_api_v1";
@@ -65,6 +66,50 @@ impl Default for BackupConfig {
     fn default() -> Self {
         Self {
             required_interval_seconds: DEFAULT_BACKUP_REQUIRED_INTERVAL_SECONDS,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+struct FeatureSettings {
+    auto_weigh: AutoWeighSettings,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AutoWeighSettings {
+    pub timeout_seconds: u16,
+    pub local_enabled: bool,
+    enabled_remote_names: Vec<String>,
+}
+
+impl Default for AutoWeighSettings {
+    fn default() -> Self {
+        Self {
+            timeout_seconds: 5,
+            local_enabled: false,
+            enabled_remote_names: Vec::new(),
+        }
+    }
+}
+
+impl AutoWeighSettings {
+    pub fn valid_timeout(seconds: u16) -> bool {
+        (1..=30).contains(&seconds)
+    }
+
+    pub fn remote_enabled(&self, name: Option<&str>) -> bool {
+        name.is_some_and(|name| self.enabled_remote_names.iter().any(|enabled| enabled == name))
+    }
+
+    pub fn set_remote_enabled(&mut self, name: String, enabled: bool) {
+        if enabled {
+            if !self.remote_enabled(Some(&name)) {
+                self.enabled_remote_names.push(name);
+            }
+        } else {
+            self.enabled_remote_names.retain(|enabled| *enabled != name);
         }
     }
 }
@@ -618,6 +663,7 @@ pub struct AppConfig {
     pub device_certificate_config: DeviceCertificateConfig,
     pub backup_config: BackupConfig,
     pub backup_status: BackupStatus,
+    feature_settings: FeatureSettings,
     active_device_certificate_hash: Option<String>,
     pub root_redirect: String,
 }
@@ -735,6 +781,7 @@ impl AppConfig {
             device_certificate_config: DeviceCertificateConfig::default(),
             backup_config: BackupConfig::default(),
             backup_status: BackupStatus::default(),
+            feature_settings: FeatureSettings::default(),
             active_device_certificate_hash: None,
             root_redirect: "/config".to_string(),
         }
@@ -832,6 +879,14 @@ impl AppConfig {
         {
             self.configured_scale = Some(scale_config);
             self.update_scale_encryption_key();
+        }
+
+        let config = self.framework.borrow_mut().fetch(String::from(FEATURE_SETTINGS_KEY));
+        if let Ok(Some(settings_store)) = config
+            && let Ok(settings) = serde_json::from_str::<FeatureSettings>(&settings_store)
+            && AutoWeighSettings::valid_timeout(settings.auto_weigh.timeout_seconds)
+        {
+            self.feature_settings = settings;
         }
 
         let config = self.framework.borrow_mut().fetch(String::from(LOCAL_SCALE_CALIBRATION_CONFIG_KEY));
@@ -980,6 +1035,25 @@ impl AppConfig {
             self.configured_scale = Some(scale_config);
         }
         self.update_scale_encryption_key();
+        Ok(())
+    }
+
+    pub fn auto_weigh_settings(&self) -> &AutoWeighSettings {
+        &self.feature_settings.auto_weigh
+    }
+
+    pub fn set_auto_weigh_settings(&mut self, auto_weigh: AutoWeighSettings) -> Result<(), String> {
+        if !AutoWeighSettings::valid_timeout(auto_weigh.timeout_seconds) {
+            return Err("Auto weigh timeout must be between 1 and 30 seconds.".into());
+        }
+        let mut settings = self.feature_settings.clone();
+        settings.auto_weigh = auto_weigh;
+        let serialized = serde_json::to_string(&settings).map_err(|err| format!("Could not encode feature settings: {err}"))?;
+        self.framework
+            .borrow()
+            .store(String::from(FEATURE_SETTINGS_KEY), serialized)
+            .map_err(|err| format!("Could not save feature settings: {err:?}"))?;
+        self.feature_settings = settings;
         Ok(())
     }
 

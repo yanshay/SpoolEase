@@ -640,6 +640,48 @@ impl Store {
             .context(CsvDbSnafu)
     }
 
+    pub async fn weigh_spool(
+        &self,
+        spool_id: &str,
+        weight_current: i32,
+        weight_new: i32,
+        should_save: impl FnOnce() -> bool,
+    ) -> Result<Option<SpoolRecord>, StoreError> {
+        let spools_db = self.spools_db.get().ok_or(StoreError::NoCsvDb)?;
+        let mut missing = false;
+        // Use the latest record and check that the automatic attempt still
+        // applies after acquiring the write lock, not when the task is queued.
+        let saved = spools_db
+            .insert_checked(|records| {
+                if !should_save() {
+                    return None;
+                }
+                let Some(record) = records.get(spool_id) else {
+                    missing = true;
+                    return None;
+                };
+                let mut spool = record.data.clone();
+                spool.weight_current = Some(weight_current);
+                spool.consumed_since_weight = 0.0;
+                if weight_new >= 0 {
+                    spool.weight_new = Some(weight_new);
+                    if weight_new > 0 {
+                        spool.added_full = Some(true);
+                        if spool.weight_core.unwrap_or(0) == 0
+                            && let Some(advertised) = spool.weight_advertised.filter(|value| *value != 0)
+                            && weight_new > advertised
+                        {
+                            spool.weight_core = Some(weight_new - advertised);
+                        }
+                    }
+                }
+                Some(spool)
+            })
+            .await
+            .context(CsvDbSnafu)?;
+        if missing { Err(StoreError::NotFound { id: spool_id.into() }) } else { Ok(saved) }
+    }
+
     pub fn get_spool_csv_by_id(&self, id: &str) -> Option<String> {
         if let Some(spools_db) = self.spools_db.get()
             && let Some(current_rec) = spools_db.records.borrow().get(id)

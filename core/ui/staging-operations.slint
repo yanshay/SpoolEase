@@ -100,6 +100,7 @@ component OperationSelectionStep inherits Rectangle {
                     enabled: AppState.spool-staging-state != SpoolStagingState.Empty && AppState.is-scale-usable-now();
                     text: "Advanced Weigh";
                     clicked => {
+                        AppBackend.cancel-auto-weigh();
                         AppState.prev-staging-operation-page = AppState.staging-operation-page;
                         AppState.staging-operation-page = StagingOperationsPage.UpdateWeight;
                     }

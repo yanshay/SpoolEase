@@ -54,6 +54,10 @@ pub enum ScaleToConsole {
     },
     ScaleVersion {
         version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        #[serde(default)]
+        reports_empty: bool,
     },
     OtaProgressUpdate(OtaProgressUpdate),
 }

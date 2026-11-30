@@ -209,6 +209,12 @@ impl NestedAppWithWebAppState<ConsoleAppState> for ConsoleWebService {
             (ApiMethod::Get, "/api/scale-config") => {
                 box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_scale_config_get).await)
             }
+            (ApiMethod::Post, "/api/auto-weigh-settings") => {
+                box_route_future!(handle_web_app_post_sync(state, request, response_writer, key, app_state, handle_auto_weigh_settings_post).await)
+            }
+            (ApiMethod::Get, "/api/auto-weigh-settings") => {
+                box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_auto_weigh_settings_get).await)
+            }
             (ApiMethod::Get, "/api/console-info") => {
                 box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_console_info_get).await)
             }
@@ -538,8 +544,12 @@ fn handle_printer_config_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppSt
 }
 
 fn handle_scale_config_post(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState, scale_config_dto: ScaleConfigDTO) -> String {
-    match state.app_config.borrow_mut().set_scale_config(scale_config_dto.into()) {
-        Ok(_) => SetConfigResponseDTO { error_text: None }.encrypt(&key.borrow()),
+    let result = state.app_config.borrow_mut().set_scale_config(scale_config_dto.into());
+    match result {
+        Ok(_) => {
+            state.view_model.borrow().cancel_auto_weigh();
+            SetConfigResponseDTO { error_text: None }.encrypt(&key.borrow())
+        }
         Err(e) => SetConfigResponseDTO {
             error_text: Some(format!("{e:?}")),
         }
@@ -553,6 +563,63 @@ fn handle_scale_config_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppStat
     let scale = borrowed_app_config.configured_scale.as_ref().unwrap_or(&default_scale_config);
     let scale_config = ScaleConfigDTO::from(scale);
     scale_config.encrypt(&key.borrow())
+}
+
+#[derive(Serialize)]
+struct AutoWeighSettingsResponse {
+    timeout_seconds: u16,
+    local_enabled: bool,
+    remote_name: Option<String>,
+    remote_enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct RemoteAutoWeighUpdate {
+    name: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct AutoWeighSettingsUpdate {
+    timeout_seconds: u16,
+    local_enabled: bool,
+    remote: Option<RemoteAutoWeighUpdate>,
+}
+encrypted_input!(AutoWeighSettingsUpdate);
+
+fn handle_auto_weigh_settings_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState) -> String {
+    let vm = state.view_model.borrow();
+    let config = state.app_config.borrow();
+    let settings = config.auto_weigh_settings();
+    let remote_name = vm.remote_auto_weigh_name();
+    AutoWeighSettingsResponse {
+        timeout_seconds: settings.timeout_seconds,
+        local_enabled: settings.local_enabled,
+        remote_name: remote_name.map(ToString::to_string),
+        remote_enabled: settings.remote_enabled(remote_name),
+    }
+    .encrypt(&key.borrow())
+}
+
+fn handle_auto_weigh_settings_post(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState, update: AutoWeighSettingsUpdate) -> String {
+    let vm = state.view_model.borrow();
+    let mut config = state.app_config.borrow_mut();
+    let mut settings = config.auto_weigh_settings().clone();
+    settings.timeout_seconds = update.timeout_seconds;
+    settings.local_enabled = update.local_enabled;
+    if let Some(remote) = update.remote {
+        if vm.remote_auto_weigh_name() != Some(remote.name.as_str()) {
+            return SetConfigResponseDTO { error_text: Some("The remote scale changed or disconnected. Refresh scale settings and try again.".into()) }
+                .encrypt(&key.borrow());
+        }
+        settings.set_remote_enabled(remote.name, remote.enabled);
+    }
+    let result = config.set_auto_weigh_settings(settings);
+    drop(config);
+    if result.is_ok() {
+        vm.cancel_auto_weigh();
+    }
+    SetConfigResponseDTO { error_text: result.err() }.encrypt(&key.borrow())
 }
 
 fn handle_console_info_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState) -> String {

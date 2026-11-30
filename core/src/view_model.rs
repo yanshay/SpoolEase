@@ -13,7 +13,7 @@ use alloc::{
 use embassy_net::Stack;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::asynchronous::LfnBuffer;
 use esp_hal::gpio::AnyPin;
@@ -38,6 +38,7 @@ use crate::api_types::{ApiPrinterSlot, ApiPrinterSlotGroup, ApiPrinterSlotsPrint
 use crate::app::{UiFilament, UiSlot, UiSlotDisplay, UiSlotGroup, UiSlotGroupKind, UiSlotState, UiSpoolRecord, UiSpoolRecordDisplay};
 use crate::app_config::{BAMBU_COLOR_NAMES, BASE_FILAMENTS, BambuPrinterConfig, FILAMENT_BRAND_NAMES, PrinterDriverConfig};
 use crate::app_ota::{AppOtaProduct, AppOtaRequest, AppOtaRequestChannel, app_ota_task};
+use crate::auto_weigh::{Feedback, PendingWeigh, Reading};
 use crate::bambu::bambu_api::GcodeState;
 use crate::bambu::driver_specific::{
     BambuAddPressureAdvance, BambuDriverCommand, BambuDriverQuery, BambuDriverQueryResult, BambuPressureAdvanceEntry,
@@ -203,6 +204,8 @@ pub struct ViewModel {
     runtime_persistence_request_channel: Rc<PrinterRuntimePersistenceRequestChannel>,
     pub app_ota_request_channel: Rc<AppOtaRequestChannel>,
     pub scale_version: Option<String>,
+    remote_auto_weigh_name: Option<String>,
+    auto_weigh_settle_timer: slint::Timer,
     control_panel_pills: RefCell<HashMap<ControlPanelPillId, crate::app::ScrollPill>>,
     storage_search: RefCell<StorageSearchSession>,
 }
@@ -549,6 +552,8 @@ impl ViewModel {
             runtime_persistence_request_channel: Rc::new(PrinterRuntimePersistenceRequestChannel::new()),
             app_ota_request_channel: Rc::new(AppOtaRequestChannel::new()),
             scale_version: None,
+            remote_auto_weigh_name: None,
+            auto_weigh_settle_timer: slint::Timer::default(),
             control_panel_pills: RefCell::new(HashMap::new()),
             storage_search: RefCell::default(),
         };
@@ -989,13 +994,23 @@ impl ViewModel {
 
         let moved_view_model = self.view_model.clone().unwrap();
         ui_app_backend.on_set_spool_weight(move |spool_id, weight_current, weight_new, final_step| {
-            let _ = moved_view_model.borrow().dispatch_async_task(AppAsyncTaskRequest::SetSpoolWeight {
+            let vm = moved_view_model.borrow();
+            vm.cancel_auto_weigh();
+            let _ = vm.dispatch_async_task(AppAsyncTaskRequest::SetSpoolWeight {
                 spool_id: spool_id.into(),
                 weight_current,
                 weight_new,
                 final_step,
-                from_button: false,
+                trigger: WeighTrigger::Console,
             });
+        });
+
+        let moved_view_model = self.view_model.clone().unwrap();
+        ui_app_backend.on_cancel_auto_weigh(move || moved_view_model.borrow().cancel_auto_weigh());
+
+        let moved_filament_staging = self.filament_staging.clone();
+        ui_app_backend.on_auto_weigh_feedback(move || {
+            Self::ui_auto_weigh_feedback(moved_filament_staging.borrow().auto_weigh.feedback(Instant::now().as_millis()))
         });
 
         let moved_view_model = self.view_model.clone().unwrap();
@@ -2893,9 +2908,10 @@ impl ViewModel {
         if let Some(ui_spool_info) = self.tag_info_to_ui_spool_info_direct(filament_staging_borrow.full_spool_rec()) {
             let ui = self.ui_weak.clone();
             if *filament_staging_borrow.origin() == StagingOrigin::Scanned {
+                let feedback = Self::ui_auto_weigh_feedback(filament_staging_borrow.auto_weigh.feedback(Instant::now().as_millis()));
                 ui.unwrap()
                     .global::<crate::app::AppState>()
-                    .invoke_read_tag_succeeded(ui_spool_info, finish_operation);
+                    .invoke_read_tag_succeeded(ui_spool_info, finish_operation, feedback);
             } else if *filament_staging_borrow.origin() == StagingOrigin::Encoded && finish_operation {
                 ui.unwrap()
                     .global::<crate::app::AppState>()
@@ -2924,7 +2940,69 @@ impl ViewModel {
         }
     }
 
+    pub fn remote_auto_weigh_name(&self) -> Option<&str> {
+        self.remote_auto_weigh_name.as_deref()
+    }
+
+    pub fn cancel_auto_weigh(&self) {
+        self.filament_staging.borrow_mut().auto_weigh.cancel();
+    }
+
+    fn ui_auto_weigh_feedback(feedback: Feedback) -> crate::app::AutoWeighFeedback {
+        match feedback {
+            Feedback::Idle => crate::app::AutoWeighFeedback::default(),
+            Feedback::Available(seconds) => crate::app::AutoWeighFeedback { seconds_left: seconds as i32, triggered: false },
+            Feedback::Triggered => crate::app::AutoWeighFeedback { seconds_left: 0, triggered: true },
+        }
+    }
+
+    fn start_auto_weigh_settle_timer(&self, deadline_ms: u64) {
+        let view_model = Rc::downgrade(self.view_model.as_ref().unwrap());
+        let delay_ms = deadline_ms.saturating_sub(Instant::now().as_millis()) + 1;
+        self.auto_weigh_settle_timer.start(
+            slint::TimerMode::SingleShot,
+            core::time::Duration::from_millis(delay_ms),
+            move || {
+                if let Some(vm) = view_model.upgrade() {
+                    let vm = vm.borrow();
+                    let expired = vm.filament_staging.borrow_mut().auto_weigh.expire_settling(Instant::now().as_millis());
+                    if expired {
+                        vm.ui_weak.unwrap().global::<crate::app::AppState>().set_auto_weigh_feedback(crate::app::AutoWeighFeedback::default());
+                        vm.message_box(
+                            "Auto Weigh Failed",
+                            "Spool detected, but the weight did not stabilize.",
+                            "",
+                            crate::app::StatusType::Error,
+                            -1,
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    fn stage_scanned_spool(&self, spool_rec: SpoolRecord, tag_id: String) {
+        {
+            let mut staging = self.filament_staging.borrow_mut();
+            let config = self.app_config.borrow();
+            let settings = config.auto_weigh_settings();
+            staging.set_spool_record(spool_rec, StagingOrigin::Scanned);
+            staging.set_scanned_tag_id(Some(tag_id));
+            staging.auto_weigh.arm(
+                Instant::now().as_millis(),
+                u64::from(settings.timeout_seconds) * 1000,
+                [
+                    config.local_scale_available() && settings.local_enabled,
+                    config.remote_scale_available() && settings.remote_enabled(self.remote_auto_weigh_name()),
+                ],
+            );
+        }
+        self.display_filament_staging(true);
+        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+    }
+
     pub fn update_spool_weight_from_button(&self, scale_weight: ScaleWeight) -> Option<bool> {
+        self.cancel_auto_weigh();
         if self.filament_staging.borrow().full_spool_rec().is_some() {
             match scale_weight {
                 ScaleWeight::Stable(weight) => {
@@ -2944,7 +3022,7 @@ impl ViewModel {
                             weight_current: weight,
                             weight_new: -1,
                             final_step: false,
-                            from_button: true,
+                            trigger: WeighTrigger::ScaleButton,
                         });
                         Some(true)
                     } else {
@@ -3259,61 +3337,54 @@ impl ViewModel {
         }
     }
 
-    // weight_new: if -1 don't touch, otherwiser set value (and added_full)
+    // A negative weight_new leaves the recorded full weight unchanged.
     async fn set_spool_weight_async(
         view_model: Rc<RefCell<ViewModel>>,
         spool_id: String,
         weight_current: i32,
         weight_new: i32,
         final_step: bool,
-        from_button: bool,
+        trigger: WeighTrigger,
     ) {
         let store = view_model.borrow().store.clone();
-        if let Some(mut spool_rec) = store.get_spool_by_id(&spool_id) {
-            spool_rec.weight_current = Some(weight_current);
-            spool_rec.consumed_since_weight = 0.0;
-            if weight_new >= 0 {
-                // ignore -1 (and potentially other negative numbers which are invalid)
-                spool_rec.weight_new = Some(weight_new);
-                if weight_new != 0 {
-                    spool_rec.added_full = Some(true);
-                    // in this case also potentially update empty if not already filled earlier
-                    if spool_rec.weight_core.unwrap_or(0) == 0 && spool_rec.weight_advertised.unwrap_or(0) != 0 {
-                        let new_weight_core = weight_new - spool_rec.weight_advertised.unwrap();
-                        if new_weight_core > 0 {
-                            spool_rec.weight_core = Some(new_weight_core);
-                        }
-                    }
-                } // else - don't touch added-full or weight_core
-            } // else - don't touch weight-new
-            match store.update_spool(spool_rec.clone(), None).await {
-                Ok(_) => {
-                    view_model.borrow().filament_staging.borrow_mut().update_spool_rec_keep_rest(spool_rec);
-                    view_model.borrow().display_filament_staging(final_step);
-                    let ui = view_model.borrow().ui_weak.unwrap();
-                    let ui_app_state = ui.global::<crate::app::AppState>();
-                    ui_app_state.invoke_updated_spool_weight(spool_id.into(), from_button);
-                }
-                Err(err) => {
-                    error!("Failed to Update Spool {spool_id} Weight");
-                    view_model.borrow().message_box(
-                        "Inventory Notice",
-                        &format!("Failed to Update Spool {spool_id} Weight"),
-                        &err.to_string(),
-                        crate::app::StatusType::Error,
-                        0,
-                    );
-                }
+        let saved = store
+            .weigh_spool(&spool_id, weight_current, weight_new, || {
+                let WeighTrigger::Auto(pending) = trigger else { return true };
+                let vm = view_model.borrow();
+                let mut staging = vm.filament_staging.borrow_mut();
+                staging.spool_rec().is_some_and(|spool_rec| spool_rec.id == spool_id)
+                    && staging.auto_weigh.take_ready(pending, Instant::now().as_millis())
+            })
+            .await;
+        if let WeighTrigger::Auto(pending) = trigger {
+            let vm = view_model.borrow();
+            if vm.filament_staging.borrow_mut().auto_weigh.finish_save(pending) {
+                vm.ui_weak.unwrap().global::<crate::app::AppState>().set_auto_weigh_feedback(crate::app::AutoWeighFeedback::default());
             }
-        } else {
-            error!("Failed to Update Spool {spool_id} Weight: Spool Id not found");
-            view_model.borrow().message_box(
-                "Inventory Notice",
-                &format!("Failed to Update Spool {spool_id} Weight"),
-                "Spool Id Not Found",
-                crate::app::StatusType::Error,
-                0,
-            );
+        }
+        match saved {
+            Ok(Some(spool_rec)) => {
+                let vm = view_model.borrow();
+                let still_staged = vm.filament_staging.borrow().spool_rec().is_some_and(|staged| staged.id == spool_id);
+                if still_staged {
+                    vm.filament_staging.borrow_mut().update_spool_rec_keep_rest(spool_rec);
+                    vm.display_filament_staging(final_step);
+                }
+                let ui = vm.ui_weak.unwrap();
+                let ui_app_state = ui.global::<crate::app::AppState>();
+                ui_app_state.invoke_updated_spool_weight(spool_id.into(), matches!(trigger, WeighTrigger::Console));
+            }
+            Ok(None) => (),
+            Err(err) => {
+                error!("Failed to Update Spool {spool_id} Weight");
+                view_model.borrow().message_box(
+                    "Inventory Notice",
+                    &format!("Failed to Update Spool {spool_id} Weight"),
+                    &err.to_string(),
+                    crate::app::StatusType::Error,
+                    0,
+                );
+            }
         }
     }
 
@@ -4191,6 +4262,12 @@ impl printer_domain::PrinterObserver for ViewModel {
 // Add support for technical PN532 severe errors reporting (when can't connect to device, etc.)
 impl SpoolTagObserver for ViewModel {
     fn on_tag_status(&mut self, status: &Status) {
+        if matches!(
+            status,
+            Status::FoundTagNowReading | Status::FoundTagNowWriting | Status::FoundTagNowErasing | Status::ReadSuccess(_)
+        ) {
+            self.cancel_auto_weigh();
+        }
         if !matches!(status, Status::Failure(spool_tag::Failure::TagReadFailure)) {
             // TagReadFailure separately without other events before could be just random error with PN532
             // and are ignored on the UI (since need an evenr prior to switch to read/write state, only then errors are considered)
@@ -4323,10 +4400,7 @@ impl SpoolTagObserver for ViewModel {
                     debug!("Scanned Tag which is in store");
                     let hex_tag = hex::encode_upper(uid);
                     if let Some(spool_rec) = self.store.get_spool_by_hex_tag(&hex_tag) {
-                        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
-                        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
-                        self.display_filament_staging(true);
-                        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+                        self.stage_scanned_spool(spool_rec, hex_tag);
                     } else {
                         error!("Tag scanned as in store, not found in store");
                     }
@@ -4336,11 +4410,7 @@ impl SpoolTagObserver for ViewModel {
                     // Check if it is a known tag
                     if let Some(spool_rec) = self.store.get_spool_by_hex_tag(&hex_tag) {
                         debug!("Scanned Tag which is in store");
-                        // Handling of tag in store, same as above
-                        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
-                        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
-                        self.display_filament_staging(true);
-                        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+                        self.stage_scanned_spool(spool_rec, hex_tag);
                     } else {
                         // Not known
                         // Check if some special format
@@ -4373,10 +4443,7 @@ impl SpoolTagObserver for ViewModel {
                 spool_tag::ReadResult::BambulabTag { uid, data } => {
                     let hex_tag = hex::encode_upper(uid);
                     if let Some(spool_rec) = self.store.get_spool_by_hex_tag(&hex_tag) {
-                        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
-                        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
-                        self.display_filament_staging(true);
-                        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+                        self.stage_scanned_spool(spool_rec, hex_tag);
                     } else if let Some(blocks) = data {
                         let bambu_tag = BambuLabTag::new(&hex_tag, blocks);
                         let bamtu_tag_str = serde_json::to_string(&bambu_tag).unwrap();
@@ -4391,10 +4458,7 @@ impl SpoolTagObserver for ViewModel {
                 spool_tag::ReadResult::SnapmakerTag { uid, data } => {
                     let hex_tag = hex::encode_upper(uid);
                     if let Some(spool_rec) = self.store.get_spool_by_hex_tag(&hex_tag) {
-                        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
-                        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
-                        self.display_filament_staging(true);
-                        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+                        self.stage_scanned_spool(spool_rec, hex_tag);
                     } else {
                         let tag = SnapmakerTag::new(&hex_tag, data);
                         if let Ok(tag_json) = serde_json::to_string(&tag) {
@@ -4678,6 +4742,38 @@ impl SpoolScaleObserver for ViewModel {
                 _ => (),
             }
         }
+    }
+
+    fn on_auto_weigh_reading(&mut self, source: ScaleSource, reading: Reading) {
+        let mut staging = self.filament_staging.borrow_mut();
+        let previous_deadline = staging.auto_weigh.settling_deadline_ms();
+        let ready = staging.auto_weigh.observe(source, reading, Instant::now().as_millis());
+        if let Some(deadline) = staging.auto_weigh.settling_deadline_ms()
+            && previous_deadline != Some(deadline)
+        {
+            self.start_auto_weigh_settle_timer(deadline);
+        }
+        if let Some(pending) = ready
+            && let Some(spool_rec) = staging.spool_rec()
+            && self
+                .dispatch_async_task(AppAsyncTaskRequest::SetSpoolWeight {
+                    spool_id: spool_rec.id.clone(),
+                    weight_current: pending.weight,
+                    weight_new: -1,
+                    final_step: false,
+                    trigger: WeighTrigger::Auto(pending),
+                })
+                .is_err()
+        {
+            staging.auto_weigh.cancel();
+            drop(staging);
+            self.message_box("Inventory Notice", "Could not save the spool weight", "Try Quick Weigh again.", crate::app::StatusType::Error, -1);
+        }
+    }
+
+    fn on_remote_scale_name_changed(&mut self, name: Option<&str>) {
+        self.remote_auto_weigh_name = name.map(ToString::to_string);
+        self.filament_staging.borrow_mut().auto_weigh.invalidate(ScaleSource::Remote);
     }
 
     fn on_scale_wifi_signal(&mut self, source: ScaleSource, signal: WifiSignal) {
@@ -5328,6 +5424,13 @@ enum UnlinkTagMode {
     ScannedTag,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum WeighTrigger {
+    Console,
+    ScaleButton,
+    Auto(PendingWeigh),
+}
+
 #[derive(Debug, Clone)]
 enum AppAsyncTaskRequest {
     LinkTagToSpool {
@@ -5347,7 +5450,7 @@ enum AppAsyncTaskRequest {
         weight_current: i32,
         weight_new: i32,
         final_step: bool,
-        from_button: bool,
+        trigger: WeighTrigger,
     },
     UpdateSpoolRec {
         spool_rec: Box<SpoolRecord>,
@@ -5405,8 +5508,8 @@ pub async fn app_async_task(view_model: Rc<RefCell<ViewModel>>) {
                 weight_current,
                 weight_new,
                 final_step,
-                from_button,
-            } => ViewModel::set_spool_weight_async(view_model.clone(), spool_id, weight_current, weight_new, final_step, from_button).await,
+                trigger,
+            } => ViewModel::set_spool_weight_async(view_model.clone(), spool_id, weight_current, weight_new, final_step, trigger).await,
             AppAsyncTaskRequest::UpdateSpoolRec { spool_rec, message_box } => {
                 ViewModel::update_spool_rec_async(view_model.clone(), spool_rec, message_box).await
             }

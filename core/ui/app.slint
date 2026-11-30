@@ -196,6 +196,11 @@ export enum SpoolStagingState {
   Unchanged,
 }
 
+export struct AutoWeighFeedback {
+    seconds-left: int,
+    triggered: bool,
+}
+
 // Functions to call rust
 export global AppBackend {
     callback clear-staging();
@@ -216,6 +221,8 @@ export global AppBackend {
     callback unlink-spool-from-all-tags(spool-id: string);
     callback unlink-scanned-tag-from-spool(spool-id: string);
     callback set-spool-weight(spool-id: string, weight_current: int, weight_new: int, final-step: bool);
+    callback cancel-auto-weigh();
+    callback auto-weigh-feedback() -> AutoWeighFeedback;
     pure callback recently_added_spool_id_if_untagged() -> string;
     pure callback get-spool-record-display(spool-id: string) -> UiSpoolRecordDisplay;
     pure callback get-spool-tag-definition-display(tag-definition-type: string, tag-definition-info: string, empty-spool-weight: int) -> UiSpoolRecordDisplay;
@@ -396,6 +403,9 @@ export global AppState {
 
     in-out property <string> user-message: "Booting ...";
     in-out property <StatusType> user-message-type: StatusType.Normal;
+    out property <string> tag-scanned-message: "Tag Scanned to Staging";
+    out property <int> scan-result-generation;
+    in-out property <AutoWeighFeedback> auto-weigh-feedback;
 
     // TODO: find a better name
     // in-out property <string> spool-inventory-dialog-message: "";
@@ -635,13 +645,15 @@ export global AppState {
             self.user-message-type = StatusType.Error;
         }
     }
-    public function read-tag-succeeded(ui-spool-info: UiSpoolRecordDisplay, final-step: bool) {
+    public function read-tag-succeeded(ui-spool-info: UiSpoolRecordDisplay, final-step: bool, feedback: AutoWeighFeedback) {
         self.spool-staging-state = SpoolStagingState.Scanned;
         self.spool-staging-info = ui-spool-info;
-        self.user-message = "Tag Scanned to Staging";
+        self.user-message = self.tag-scanned-message;
         self.user-message-type = StatusType.Success;
         start-highlight-staging();
         if final-step {
+            self.scan-result-generation += 1;
+            self.auto-weigh-feedback = feedback;
             self.control-state = ControlState.PostAction;
         }
     }
@@ -663,9 +675,9 @@ export global AppState {
         }
     }
 
-    public function updated-spool-weight(spool-id: string, from_button: bool) {
+    public function updated-spool-weight(spool-id: string, return-to-ready: bool) {
         self.show-message-box("Inventory Notice", "Updated Spool \{spool-id} Weight", "", StatusType.Success, -1);
-        if !from_button && (self.control-state == ControlState.StagingSelected || self.control-state == ControlState.NewTagScan) {
+        if return-to-ready && (self.control-state == ControlState.StagingSelected || self.control-state == ControlState.NewTagScan) {
             self.control-state = ControlState.Ready;
         }
     }

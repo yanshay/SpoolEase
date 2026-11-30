@@ -15,6 +15,7 @@ mod api_types;
 mod app;
 mod app_config;
 mod app_ota;
+mod auto_weigh;
 mod bambu;
 mod certgen;
 #[allow(dead_code)]
