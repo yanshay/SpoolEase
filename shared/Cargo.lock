@@ -1972,8 +1972,8 @@ dependencies = [
 
 [[package]]
 name = "esp-hal-app-framework"
-version = "0.7.5"
-source = "git+https://github.com/yanshay/esp-hal-app/?tag=0.7.5#14107323c3dbc9c5cc902fbfb87e07a9815c1e7a"
+version = "0.7.6"
+source = "git+https://github.com/yanshay/esp-hal-app/?tag=0.7.6#9069eff74c5879fbead21475a68ea98e77704d2a"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2050,7 +2050,7 @@ dependencies = [
 [[package]]
 name = "esp-hal-app-framework-macros"
 version = "0.1.0"
-source = "git+https://github.com/yanshay/esp-hal-app/?tag=0.7.5#14107323c3dbc9c5cc902fbfb87e07a9815c1e7a"
+source = "git+https://github.com/yanshay/esp-hal-app/?tag=0.7.6#9069eff74c5879fbead21475a68ea98e77704d2a"
 dependencies = [
  "flate2",
  "proc-macro2",
@@ -2157,6 +2157,10 @@ dependencies = [
  "cfg-if",
  "document-features",
  "embassy-net-driver",
+ "embedded-io 0.6.1",
+ "embedded-io 0.7.1",
+ "embedded-io-async 0.6.1",
+ "embedded-io-async 0.7.0",
  "enumset",
  "esp-alloc",
  "esp-config",
@@ -5372,7 +5376,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "0.5.5"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "critical-section",

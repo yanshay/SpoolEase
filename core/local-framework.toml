@@ -1,0 +1,7 @@
+# From console/core, build: cargo build --release --config ./local-framework.toml
+# Build, flash, and monitor: cargo run --release --config ./local-framework.toml
+
+# Cargo resolves paths in this config from console/, one level above this file's directory.
+[patch."https://github.com/yanshay/esp-hal-app/"]
+esp-hal-app-framework = { path = "../../esp-hal-app/esp-hal-app-framework" }
+esp-hal-app-framework-macros = { path = "../../esp-hal-app/esp-hal-app-framework-macros" }
