@@ -1,39 +1,9 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScaleSource {
-    Local,
-    Remote,
-}
-
-impl ScaleSource {
-    fn index(self) -> usize {
-        match self {
-            Self::Local => 0,
-            Self::Remote => 1,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reading {
-    Unavailable,
-    LegacyStartup { assume_empty_at_ms: u64 },
-    Empty,
-    NewLoad,
-    Unstable,
-    Stable(i32),
-}
-
-impl Reading {
-    fn is_empty(self, now_ms: u64) -> bool {
-        self == Self::Empty || matches!(self, Self::LegacyStartup { assume_empty_at_ms } if now_ms >= assume_empty_at_ms)
-    }
-}
+use crate::scale_reading::{Reading, ScaleSource};
 
 const SETTLE_TIMEOUT_MS: u64 = 10_000;
-pub const LEGACY_STARTUP_GRACE_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PendingWeigh {
+pub struct PendingScanAutoWeigh {
     token: u32,
     pub weight: i32,
 }
@@ -41,8 +11,8 @@ pub struct PendingWeigh {
 enum Phase {
     WaitingForLoad,
     Settling(ScaleSource),
-    Queued(ScaleSource, PendingWeigh),
-    Saving(PendingWeigh),
+    Queued(ScaleSource, PendingScanAutoWeigh),
+    Saving(PendingScanAutoWeigh),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,13 +29,13 @@ struct Attempt {
     phase: Phase,
 }
 
-pub struct AutoWeigh {
+pub struct ScanAutoWeigh {
     readings: [Reading; 2],
     attempt: Option<Attempt>,
     next_token: u32,
 }
 
-impl Default for AutoWeigh {
+impl Default for ScanAutoWeigh {
     fn default() -> Self {
         Self {
             readings: [Reading::Unavailable; 2],
@@ -75,7 +45,7 @@ impl Default for AutoWeigh {
     }
 }
 
-impl AutoWeigh {
+impl ScanAutoWeigh {
     pub fn arm(&mut self, now_ms: u64, window_ms: u64, enabled: [bool; 2]) {
         let eligible = core::array::from_fn(|i| enabled[i] && self.readings[i].is_empty(now_ms));
         self.attempt = eligible.into_iter().any(|value| value).then_some(Attempt {
@@ -128,7 +98,7 @@ impl AutoWeigh {
         }
     }
 
-    pub fn observe(&mut self, source: ScaleSource, reading: Reading, now_ms: u64) -> Option<PendingWeigh> {
+    pub fn observe(&mut self, source: ScaleSource, reading: Reading, now_ms: u64) -> Option<PendingScanAutoWeigh> {
         let index = source.index();
         let previous = core::mem::replace(&mut self.readings[index], reading);
         if self.attempt.as_ref().is_some_and(|attempt| matches!(attempt.phase, Phase::Saving(_)))
@@ -154,7 +124,7 @@ impl AutoWeigh {
                 Phase::Settling(selected) if selected == source => match reading {
                     Reading::Stable(weight) if weight > 0 => {
                         self.next_token = self.next_token.wrapping_add(1);
-                        let pending = PendingWeigh {
+                        let pending = PendingScanAutoWeigh {
                             token: self.next_token,
                             weight,
                         };
@@ -182,7 +152,7 @@ impl AutoWeigh {
     }
 
     /// Commit a queued weight to the store; later readings no longer affect it.
-    pub fn take_ready(&mut self, pending: PendingWeigh, now_ms: u64) -> bool {
+    pub fn take_ready(&mut self, pending: PendingScanAutoWeigh, now_ms: u64) -> bool {
         let Some(attempt) = &mut self.attempt else { return false };
         if !matches!(attempt.phase, Phase::Queued(_, current) if pending == current) {
             return false;
@@ -195,7 +165,7 @@ impl AutoWeigh {
         true
     }
 
-    pub fn finish_save(&mut self, pending: PendingWeigh) -> bool {
+    pub fn finish_save(&mut self, pending: PendingScanAutoWeigh) -> bool {
         // A failed write may return before it takes the queued weight.
         let matches = self
             .attempt
@@ -210,11 +180,11 @@ impl AutoWeigh {
 
 #[cfg(test)]
 mod tests {
-    use super::{AutoWeigh, Feedback, Reading, ScaleSource::*};
+    use super::{Feedback, Reading, ScaleSource::*, ScanAutoWeigh};
 
     #[test]
     fn countdown_only_shows_while_an_eligible_scale_is_waiting_for_a_load() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);
         weigh.arm(100, 3000, [false, true]);
         assert_eq!(weigh.feedback(100), Feedback::Idle);
@@ -234,7 +204,7 @@ mod tests {
 
     #[test]
     fn triggered_stays_visible_until_save_finishes() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);
         weigh.arm(100, 3000, [true, false]);
         weigh.observe(Local, Reading::NewLoad, 3000);
@@ -251,7 +221,7 @@ mod tests {
 
     #[test]
     fn cancel_while_settling_prevents_save() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);
         weigh.arm(100, 3000, [true, false]);
         weigh.observe(Local, Reading::NewLoad, 200);
@@ -263,7 +233,7 @@ mod tests {
 
     #[test]
     fn settling_timeout_is_reported_once_even_if_a_late_reading_arrives() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);
         weigh.arm(100, 3000, [true, false]);
         assert!(!weigh.expire_settling(3200));
@@ -279,7 +249,7 @@ mod tests {
 
     #[test]
     fn queued_stable_weight_cannot_report_a_settling_timeout() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);
         weigh.arm(100, 3000, [true, false]);
         weigh.observe(Local, Reading::NewLoad, 200);
@@ -289,7 +259,7 @@ mod tests {
 
     #[test]
     fn starts_in_time_and_settles_after_placement_deadline_only_once() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Remote, Reading::Empty, 0);
         weigh.arm(100, 3000, [false, true]);
         assert_eq!(weigh.observe(Remote, Reading::NewLoad, 3099), None);
@@ -302,7 +272,7 @@ mod tests {
 
     #[test]
     fn ignores_already_loaded_disabled_and_late_loads() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::NewLoad, 0);
         weigh.observe(Remote, Reading::Empty, 0);
         weigh.arm(100, 3000, [true, false]);
@@ -318,7 +288,7 @@ mod tests {
     #[test]
     fn unload_or_second_scale_cancels_without_retry() {
         for event in [(Local, Reading::Empty), (Remote, Reading::NewLoad), (Local, Reading::Unavailable)] {
-            let mut weigh = AutoWeigh::default();
+            let mut weigh = ScanAutoWeigh::default();
             weigh.observe(Local, Reading::Empty, 0);
             weigh.observe(Remote, Reading::Empty, 0);
             weigh.arm(100, 3000, [true, true]);
@@ -331,7 +301,7 @@ mod tests {
 
     #[test]
     fn legacy_wait_only_applies_to_scans_after_grace() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Remote, Reading::LegacyStartup { assume_empty_at_ms: 5000 }, 100);
         weigh.arm(4999, 3000, [false, true]);
         weigh.observe(Remote, Reading::NewLoad, 5001);
@@ -344,7 +314,7 @@ mod tests {
 
     #[test]
     fn stale_queue_item_cannot_consume_new_attempt() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);
         weigh.arm(100, 3000, [true, false]);
         weigh.observe(Local, Reading::NewLoad, 500);
@@ -361,7 +331,7 @@ mod tests {
 
     #[test]
     fn confirmed_empty_is_immediate_but_loaded_on_connect_never_arms() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Remote, Reading::LegacyStartup { assume_empty_at_ms: 5000 }, 0);
         weigh.observe(Remote, Reading::NewLoad, 1600);
         weigh.arm(6000, 3000, [false, true]);
@@ -376,7 +346,7 @@ mod tests {
 
     #[test]
     fn disconnect_or_name_change_only_invalidates_the_affected_scale() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);
         weigh.observe(Remote, Reading::Empty, 0);
         weigh.arm(100, 3000, [true, true]);
@@ -390,7 +360,7 @@ mod tests {
 
     #[test]
     fn settle_deadline_and_lost_stability_cancel() {
-        let mut weigh = AutoWeigh::default();
+        let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);
         weigh.arm(100, 3000, [true, false]);
         weigh.observe(Local, Reading::NewLoad, 200);

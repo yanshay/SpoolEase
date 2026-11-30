@@ -73,18 +73,18 @@ impl Default for BackupConfig {
 #[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 struct FeatureSettings {
-    auto_weigh: AutoWeighSettings,
+    scan_auto_weigh: ScanAutoWeighSettings,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
-pub struct AutoWeighSettings {
+pub struct ScanAutoWeighSettings {
     pub timeout_seconds: u16,
     pub local_enabled: bool,
     enabled_remote_names: Vec<String>,
 }
 
-impl Default for AutoWeighSettings {
+impl Default for ScanAutoWeighSettings {
     fn default() -> Self {
         Self {
             timeout_seconds: 5,
@@ -94,7 +94,7 @@ impl Default for AutoWeighSettings {
     }
 }
 
-impl AutoWeighSettings {
+impl ScanAutoWeighSettings {
     pub fn valid_timeout(seconds: u16) -> bool {
         (1..=30).contains(&seconds)
     }
@@ -884,7 +884,7 @@ impl AppConfig {
         let config = self.framework.borrow_mut().fetch(String::from(FEATURE_SETTINGS_KEY));
         if let Ok(Some(settings_store)) = config
             && let Ok(settings) = serde_json::from_str::<FeatureSettings>(&settings_store)
-            && AutoWeighSettings::valid_timeout(settings.auto_weigh.timeout_seconds)
+            && ScanAutoWeighSettings::valid_timeout(settings.scan_auto_weigh.timeout_seconds)
         {
             self.feature_settings = settings;
         }
@@ -1038,16 +1038,16 @@ impl AppConfig {
         Ok(())
     }
 
-    pub fn auto_weigh_settings(&self) -> &AutoWeighSettings {
-        &self.feature_settings.auto_weigh
+    pub fn scan_auto_weigh_settings(&self) -> &ScanAutoWeighSettings {
+        &self.feature_settings.scan_auto_weigh
     }
 
-    pub fn set_auto_weigh_settings(&mut self, auto_weigh: AutoWeighSettings) -> Result<(), String> {
-        if !AutoWeighSettings::valid_timeout(auto_weigh.timeout_seconds) {
-            return Err("Auto weigh timeout must be between 1 and 30 seconds.".into());
+    pub fn set_scan_auto_weigh_settings(&mut self, scan_auto_weigh: ScanAutoWeighSettings) -> Result<(), String> {
+        if !ScanAutoWeighSettings::valid_timeout(scan_auto_weigh.timeout_seconds) {
+            return Err("Scan Auto Weigh timeout must be between 1 and 30 seconds.".into());
         }
         let mut settings = self.feature_settings.clone();
-        settings.auto_weigh = auto_weigh;
+        settings.scan_auto_weigh = scan_auto_weigh;
         let serialized = serde_json::to_string(&settings).map_err(|err| format!("Could not encode feature settings: {err}"))?;
         self.framework
             .borrow()

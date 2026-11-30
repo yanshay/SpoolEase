@@ -196,7 +196,7 @@ export enum SpoolStagingState {
   Unchanged,
 }
 
-export struct AutoWeighFeedback {
+export struct ScanAutoWeighFeedback {
     seconds-left: int,
     triggered: bool,
     saving: bool,
@@ -222,8 +222,8 @@ export global AppBackend {
     callback unlink-spool-from-all-tags(spool-id: string);
     callback unlink-scanned-tag-from-spool(spool-id: string);
     callback set-spool-weight(spool-id: string, weight_current: int, weight_new: int, final-step: bool);
-    callback cancel-auto-weigh();
-    callback auto-weigh-feedback() -> AutoWeighFeedback;
+    callback cancel-scan-auto-weigh();
+    callback scan-auto-weigh-feedback() -> ScanAutoWeighFeedback;
     pure callback recently_added_spool_id_if_untagged() -> string;
     pure callback get-spool-record-display(spool-id: string) -> UiSpoolRecordDisplay;
     pure callback get-spool-tag-definition-display(tag-definition-type: string, tag-definition-info: string, empty-spool-weight: int) -> UiSpoolRecordDisplay;
@@ -406,7 +406,7 @@ export global AppState {
     in-out property <StatusType> user-message-type: StatusType.Normal;
     out property <string> tag-scanned-message: "Tag Scanned to Staging";
     out property <int> scan-result-generation;
-    in-out property <AutoWeighFeedback> auto-weigh-feedback;
+    in-out property <ScanAutoWeighFeedback> scan-auto-weigh-feedback;
 
     // TODO: find a better name
     // in-out property <string> spool-inventory-dialog-message: "";
@@ -646,7 +646,7 @@ export global AppState {
             self.user-message-type = StatusType.Error;
         }
     }
-    public function read-tag-succeeded(ui-spool-info: UiSpoolRecordDisplay, final-step: bool, feedback: AutoWeighFeedback) {
+    public function read-tag-succeeded(ui-spool-info: UiSpoolRecordDisplay, final-step: bool, feedback: ScanAutoWeighFeedback) {
         self.spool-staging-state = SpoolStagingState.Scanned;
         self.spool-staging-info = ui-spool-info;
         self.user-message = self.tag-scanned-message;
@@ -654,7 +654,7 @@ export global AppState {
         start-highlight-staging();
         if final-step {
             self.scan-result-generation += 1;
-            self.auto-weigh-feedback = feedback;
+            self.scan-auto-weigh-feedback = feedback;
             self.control-state = ControlState.PostAction;
         }
     }

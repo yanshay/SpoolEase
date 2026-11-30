@@ -38,7 +38,6 @@ use crate::api_types::{ApiPrinterSlot, ApiPrinterSlotGroup, ApiPrinterSlotsPrint
 use crate::app::{UiFilament, UiSlot, UiSlotDisplay, UiSlotGroup, UiSlotGroupKind, UiSlotState, UiSpoolRecord, UiSpoolRecordDisplay};
 use crate::app_config::{BAMBU_COLOR_NAMES, BASE_FILAMENTS, BambuPrinterConfig, FILAMENT_BRAND_NAMES, PrinterDriverConfig};
 use crate::app_ota::{AppOtaProduct, AppOtaRequest, AppOtaRequestChannel, app_ota_task};
-use crate::auto_weigh::{Feedback, PendingWeigh, Reading};
 use crate::bambu::bambu_api::GcodeState;
 use crate::bambu::driver_specific::{
     BambuAddPressureAdvance, BambuDriverCommand, BambuDriverQuery, BambuDriverQueryResult, BambuPressureAdvanceEntry,
@@ -50,6 +49,8 @@ use crate::printer::{
     PrinterRuntimePersistenceRequestChannel, PrinterRuntimePersistenceRequestKind, SlotAssignMode, SlotConfigurationOutcome, SlotId, SlotLoadToken,
     manager::PrinterManager,
 };
+use crate::scale_reading::Reading;
+use crate::scan_auto_weigh::{Feedback, PendingScanAutoWeigh};
 use crate::settings::{DISPLAY_HEIGHT_PX, DISPLAY_WIDTH_PX, MAX_NUM_PRINTERS, OTA_TOML_FILENAME};
 use crate::spool_record::{FullSpoolRecord, OriginData, SpoolRecord, SpoolRecordExt};
 use crate::spool_scale::{self, ScaleSource, ScaleStatus, ScaleWeight, SpoolScaleObserver};
@@ -204,8 +205,8 @@ pub struct ViewModel {
     runtime_persistence_request_channel: Rc<PrinterRuntimePersistenceRequestChannel>,
     pub app_ota_request_channel: Rc<AppOtaRequestChannel>,
     pub scale_version: Option<String>,
-    remote_auto_weigh_name: Option<String>,
-    auto_weigh_settle_timer: slint::Timer,
+    remote_scale_device_name: Option<String>,
+    scan_auto_weigh_settle_timer: slint::Timer,
     control_panel_pills: RefCell<HashMap<ControlPanelPillId, crate::app::ScrollPill>>,
     storage_search: RefCell<StorageSearchSession>,
 }
@@ -552,8 +553,8 @@ impl ViewModel {
             runtime_persistence_request_channel: Rc::new(PrinterRuntimePersistenceRequestChannel::new()),
             app_ota_request_channel: Rc::new(AppOtaRequestChannel::new()),
             scale_version: None,
-            remote_auto_weigh_name: None,
-            auto_weigh_settle_timer: slint::Timer::default(),
+            remote_scale_device_name: None,
+            scan_auto_weigh_settle_timer: slint::Timer::default(),
             control_panel_pills: RefCell::new(HashMap::new()),
             storage_search: RefCell::default(),
         };
@@ -995,7 +996,7 @@ impl ViewModel {
         let moved_view_model = self.view_model.clone().unwrap();
         ui_app_backend.on_set_spool_weight(move |spool_id, weight_current, weight_new, final_step| {
             let vm = moved_view_model.borrow();
-            vm.cancel_auto_weigh();
+            vm.cancel_scan_auto_weigh();
             let _ = vm.dispatch_async_task(AppAsyncTaskRequest::SetSpoolWeight {
                 spool_id: spool_id.into(),
                 weight_current,
@@ -1006,11 +1007,11 @@ impl ViewModel {
         });
 
         let moved_view_model = self.view_model.clone().unwrap();
-        ui_app_backend.on_cancel_auto_weigh(move || moved_view_model.borrow().cancel_auto_weigh());
+        ui_app_backend.on_cancel_scan_auto_weigh(move || moved_view_model.borrow().cancel_scan_auto_weigh());
 
         let moved_filament_staging = self.filament_staging.clone();
-        ui_app_backend.on_auto_weigh_feedback(move || {
-            Self::ui_auto_weigh_feedback(moved_filament_staging.borrow().auto_weigh.feedback(Instant::now().as_millis()))
+        ui_app_backend.on_scan_auto_weigh_feedback(move || {
+            Self::ui_scan_auto_weigh_feedback(moved_filament_staging.borrow().scan_auto_weigh.feedback(Instant::now().as_millis()))
         });
 
         let moved_view_model = self.view_model.clone().unwrap();
@@ -2908,7 +2909,7 @@ impl ViewModel {
         if let Some(ui_spool_info) = self.tag_info_to_ui_spool_info_direct(filament_staging_borrow.full_spool_rec()) {
             let ui = self.ui_weak.clone();
             if *filament_staging_borrow.origin() == StagingOrigin::Scanned {
-                let feedback = Self::ui_auto_weigh_feedback(filament_staging_borrow.auto_weigh.feedback(Instant::now().as_millis()));
+                let feedback = Self::ui_scan_auto_weigh_feedback(filament_staging_borrow.scan_auto_weigh.feedback(Instant::now().as_millis()));
                 ui.unwrap()
                     .global::<crate::app::AppState>()
                     .invoke_read_tag_succeeded(ui_spool_info, finish_operation, feedback);
@@ -2940,37 +2941,40 @@ impl ViewModel {
         }
     }
 
-    pub fn remote_auto_weigh_name(&self) -> Option<&str> {
-        self.remote_auto_weigh_name.as_deref()
+    pub fn remote_scale_device_name(&self) -> Option<&str> {
+        self.remote_scale_device_name.as_deref()
     }
 
-    pub fn cancel_auto_weigh(&self) {
-        self.filament_staging.borrow_mut().auto_weigh.cancel();
+    pub fn cancel_scan_auto_weigh(&self) {
+        self.filament_staging.borrow_mut().scan_auto_weigh.cancel();
     }
 
-    fn ui_auto_weigh_feedback(feedback: Feedback) -> crate::app::AutoWeighFeedback {
+    fn ui_scan_auto_weigh_feedback(feedback: Feedback) -> crate::app::ScanAutoWeighFeedback {
         match feedback {
-            Feedback::Idle => crate::app::AutoWeighFeedback::default(),
-            Feedback::Available(seconds) => crate::app::AutoWeighFeedback { seconds_left: seconds as i32, ..Default::default() },
-            Feedback::Triggered => crate::app::AutoWeighFeedback { triggered: true, ..Default::default() },
-            Feedback::Saving => crate::app::AutoWeighFeedback { triggered: true, saving: true, ..Default::default() },
+            Feedback::Idle => crate::app::ScanAutoWeighFeedback::default(),
+            Feedback::Available(seconds) => crate::app::ScanAutoWeighFeedback { seconds_left: seconds as i32, ..Default::default() },
+            Feedback::Triggered => crate::app::ScanAutoWeighFeedback { triggered: true, ..Default::default() },
+            Feedback::Saving => crate::app::ScanAutoWeighFeedback { triggered: true, saving: true, ..Default::default() },
         }
     }
 
-    fn start_auto_weigh_settle_timer(&self, deadline_ms: u64) {
+    fn start_scan_auto_weigh_settle_timer(&self, deadline_ms: u64) {
         let view_model = Rc::downgrade(self.view_model.as_ref().unwrap());
         let delay_ms = deadline_ms.saturating_sub(Instant::now().as_millis()) + 1;
-        self.auto_weigh_settle_timer.start(
+        self.scan_auto_weigh_settle_timer.start(
             slint::TimerMode::SingleShot,
             core::time::Duration::from_millis(delay_ms),
             move || {
                 if let Some(vm) = view_model.upgrade() {
                     let vm = vm.borrow();
-                    let expired = vm.filament_staging.borrow_mut().auto_weigh.expire_settling(Instant::now().as_millis());
+                    let expired = vm.filament_staging.borrow_mut().scan_auto_weigh.expire_settling(Instant::now().as_millis());
                     if expired {
-                        vm.ui_weak.unwrap().global::<crate::app::AppState>().set_auto_weigh_feedback(crate::app::AutoWeighFeedback::default());
+                        vm.ui_weak
+                            .unwrap()
+                            .global::<crate::app::AppState>()
+                            .set_scan_auto_weigh_feedback(crate::app::ScanAutoWeighFeedback::default());
                         vm.message_box(
-                            "Auto Weigh Failed",
+                            "Scan Auto Weigh Failed",
                             "Spool detected, but the weight did not stabilize.",
                             "",
                             crate::app::StatusType::Error,
@@ -2986,15 +2990,15 @@ impl ViewModel {
         {
             let mut staging = self.filament_staging.borrow_mut();
             let config = self.app_config.borrow();
-            let settings = config.auto_weigh_settings();
+            let settings = config.scan_auto_weigh_settings();
             staging.set_spool_record(spool_rec, StagingOrigin::Scanned);
             staging.set_scanned_tag_id(Some(tag_id));
-            staging.auto_weigh.arm(
+            staging.scan_auto_weigh.arm(
                 Instant::now().as_millis(),
                 u64::from(settings.timeout_seconds) * 1000,
                 [
                     config.local_scale_available() && settings.local_enabled,
-                    config.remote_scale_available() && settings.remote_enabled(self.remote_auto_weigh_name()),
+                    config.remote_scale_available() && settings.remote_enabled(self.remote_scale_device_name()),
                 ],
             );
         }
@@ -3003,7 +3007,7 @@ impl ViewModel {
     }
 
     pub fn update_spool_weight_from_button(&self, scale_weight: ScaleWeight) -> Option<bool> {
-        self.cancel_auto_weigh();
+        self.cancel_scan_auto_weigh();
         if self.filament_staging.borrow().full_spool_rec().is_some() {
             match scale_weight {
                 ScaleWeight::Stable(weight) => {
@@ -3350,23 +3354,29 @@ impl ViewModel {
         let store = view_model.borrow().store.clone();
         let saved = store
             .weigh_spool(&spool_id, weight_current, weight_new, || {
-                let WeighTrigger::Auto(pending) = trigger else { return true };
+                let WeighTrigger::ScanAutoWeigh(pending) = trigger else { return true };
                 let vm = view_model.borrow();
                 let ready = {
                     let mut staging = vm.filament_staging.borrow_mut();
                     staging.spool_rec().is_some_and(|spool_rec| spool_rec.id == spool_id)
-                        && staging.auto_weigh.take_ready(pending, Instant::now().as_millis())
+                        && staging.scan_auto_weigh.take_ready(pending, Instant::now().as_millis())
                 };
                 if ready {
-                    vm.ui_weak.unwrap().global::<crate::app::AppState>().set_auto_weigh_feedback(Self::ui_auto_weigh_feedback(Feedback::Saving));
+                    vm.ui_weak
+                        .unwrap()
+                        .global::<crate::app::AppState>()
+                        .set_scan_auto_weigh_feedback(Self::ui_scan_auto_weigh_feedback(Feedback::Saving));
                 }
                 ready
             })
             .await;
-        if let WeighTrigger::Auto(pending) = trigger {
+        if let WeighTrigger::ScanAutoWeigh(pending) = trigger {
             let vm = view_model.borrow();
-            if vm.filament_staging.borrow_mut().auto_weigh.finish_save(pending) {
-                vm.ui_weak.unwrap().global::<crate::app::AppState>().set_auto_weigh_feedback(crate::app::AutoWeighFeedback::default());
+            if vm.filament_staging.borrow_mut().scan_auto_weigh.finish_save(pending) {
+                vm.ui_weak
+                    .unwrap()
+                    .global::<crate::app::AppState>()
+                    .set_scan_auto_weigh_feedback(crate::app::ScanAutoWeighFeedback::default());
             }
         }
         match saved {
@@ -4273,7 +4283,7 @@ impl SpoolTagObserver for ViewModel {
             status,
             Status::FoundTagNowReading | Status::FoundTagNowWriting | Status::FoundTagNowErasing | Status::ReadSuccess(_)
         ) {
-            self.cancel_auto_weigh();
+            self.cancel_scan_auto_weigh();
         }
         if !matches!(status, Status::Failure(spool_tag::Failure::TagReadFailure)) {
             // TagReadFailure separately without other events before could be just random error with PN532
@@ -4751,14 +4761,14 @@ impl SpoolScaleObserver for ViewModel {
         }
     }
 
-    fn on_auto_weigh_reading(&mut self, source: ScaleSource, reading: Reading) {
+    fn on_scale_reading(&mut self, source: ScaleSource, reading: Reading) {
         let mut staging = self.filament_staging.borrow_mut();
-        let previous_deadline = staging.auto_weigh.settling_deadline_ms();
-        let ready = staging.auto_weigh.observe(source, reading, Instant::now().as_millis());
-        if let Some(deadline) = staging.auto_weigh.settling_deadline_ms()
+        let previous_deadline = staging.scan_auto_weigh.settling_deadline_ms();
+        let ready = staging.scan_auto_weigh.observe(source, reading, Instant::now().as_millis());
+        if let Some(deadline) = staging.scan_auto_weigh.settling_deadline_ms()
             && previous_deadline != Some(deadline)
         {
-            self.start_auto_weigh_settle_timer(deadline);
+            self.start_scan_auto_weigh_settle_timer(deadline);
         }
         if let Some(pending) = ready
             && let Some(spool_rec) = staging.spool_rec()
@@ -4768,19 +4778,19 @@ impl SpoolScaleObserver for ViewModel {
                     weight_current: pending.weight,
                     weight_new: -1,
                     final_step: false,
-                    trigger: WeighTrigger::Auto(pending),
+                    trigger: WeighTrigger::ScanAutoWeigh(pending),
                 })
                 .is_err()
         {
-            staging.auto_weigh.cancel();
+            staging.scan_auto_weigh.cancel();
             drop(staging);
             self.message_box("Inventory Notice", "Could not save the spool weight", "Try Quick Weigh again.", crate::app::StatusType::Error, -1);
         }
     }
 
     fn on_remote_scale_name_changed(&mut self, name: Option<&str>) {
-        self.remote_auto_weigh_name = name.map(ToString::to_string);
-        self.filament_staging.borrow_mut().auto_weigh.invalidate(ScaleSource::Remote);
+        self.remote_scale_device_name = name.map(ToString::to_string);
+        self.filament_staging.borrow_mut().scan_auto_weigh.invalidate(ScaleSource::Remote);
     }
 
     fn on_scale_wifi_signal(&mut self, source: ScaleSource, signal: WifiSignal) {
@@ -5435,7 +5445,7 @@ enum UnlinkTagMode {
 enum WeighTrigger {
     Console,
     ScaleButton,
-    Auto(PendingWeigh),
+    ScanAutoWeigh(PendingScanAutoWeigh),
 }
 
 #[derive(Debug, Clone)]

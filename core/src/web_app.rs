@@ -209,11 +209,12 @@ impl NestedAppWithWebAppState<ConsoleAppState> for ConsoleWebService {
             (ApiMethod::Get, "/api/scale-config") => {
                 box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_scale_config_get).await)
             }
-            (ApiMethod::Post, "/api/auto-weigh-settings") => {
-                box_route_future!(handle_web_app_post_sync(state, request, response_writer, key, app_state, handle_auto_weigh_settings_post).await)
+            // The old route still serves cached Inventory pages.
+            (ApiMethod::Post, "/api/scan-auto-weigh-settings" | "/api/auto-weigh-settings") => {
+                box_route_future!(handle_web_app_post_sync(state, request, response_writer, key, app_state, handle_scan_auto_weigh_settings_post).await)
             }
-            (ApiMethod::Get, "/api/auto-weigh-settings") => {
-                box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_auto_weigh_settings_get).await)
+            (ApiMethod::Get, "/api/scan-auto-weigh-settings" | "/api/auto-weigh-settings") => {
+                box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_scan_auto_weigh_settings_get).await)
             }
             (ApiMethod::Get, "/api/console-info") => {
                 box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_console_info_get).await)
@@ -547,7 +548,7 @@ fn handle_scale_config_post(key: &'static RefCell<Vec<u8>>, state: ConsoleAppSta
     let result = state.app_config.borrow_mut().set_scale_config(scale_config_dto.into());
     match result {
         Ok(_) => {
-            state.view_model.borrow().cancel_auto_weigh();
+            state.view_model.borrow().cancel_scan_auto_weigh();
             SetConfigResponseDTO { error_text: None }.encrypt(&key.borrow())
         }
         Err(e) => SetConfigResponseDTO {
@@ -566,7 +567,7 @@ fn handle_scale_config_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppStat
 }
 
 #[derive(Serialize)]
-struct AutoWeighSettingsResponse {
+struct ScanAutoWeighSettingsResponse {
     timeout_seconds: u16,
     local_enabled: bool,
     remote_name: Option<String>,
@@ -574,25 +575,25 @@ struct AutoWeighSettingsResponse {
 }
 
 #[derive(Deserialize)]
-struct RemoteAutoWeighUpdate {
+struct RemoteScanAutoWeighUpdate {
     name: String,
     enabled: bool,
 }
 
 #[derive(Deserialize)]
-struct AutoWeighSettingsUpdate {
+struct ScanAutoWeighSettingsUpdate {
     timeout_seconds: u16,
     local_enabled: bool,
-    remote: Option<RemoteAutoWeighUpdate>,
+    remote: Option<RemoteScanAutoWeighUpdate>,
 }
-encrypted_input!(AutoWeighSettingsUpdate);
+encrypted_input!(ScanAutoWeighSettingsUpdate);
 
-fn handle_auto_weigh_settings_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState) -> String {
+fn handle_scan_auto_weigh_settings_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState) -> String {
     let vm = state.view_model.borrow();
     let config = state.app_config.borrow();
-    let settings = config.auto_weigh_settings();
-    let remote_name = vm.remote_auto_weigh_name();
-    AutoWeighSettingsResponse {
+    let settings = config.scan_auto_weigh_settings();
+    let remote_name = vm.remote_scale_device_name();
+    ScanAutoWeighSettingsResponse {
         timeout_seconds: settings.timeout_seconds,
         local_enabled: settings.local_enabled,
         remote_name: remote_name.map(ToString::to_string),
@@ -601,23 +602,23 @@ fn handle_auto_weigh_settings_get(key: &'static RefCell<Vec<u8>>, state: Console
     .encrypt(&key.borrow())
 }
 
-fn handle_auto_weigh_settings_post(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState, update: AutoWeighSettingsUpdate) -> String {
+fn handle_scan_auto_weigh_settings_post(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState, update: ScanAutoWeighSettingsUpdate) -> String {
     let vm = state.view_model.borrow();
     let mut config = state.app_config.borrow_mut();
-    let mut settings = config.auto_weigh_settings().clone();
+    let mut settings = config.scan_auto_weigh_settings().clone();
     settings.timeout_seconds = update.timeout_seconds;
     settings.local_enabled = update.local_enabled;
     if let Some(remote) = update.remote {
-        if vm.remote_auto_weigh_name() != Some(remote.name.as_str()) {
+        if vm.remote_scale_device_name() != Some(remote.name.as_str()) {
             return SetConfigResponseDTO { error_text: Some("The remote scale changed or disconnected. Refresh scale settings and try again.".into()) }
                 .encrypt(&key.borrow());
         }
         settings.set_remote_enabled(remote.name, remote.enabled);
     }
-    let result = config.set_auto_weigh_settings(settings);
+    let result = config.set_scan_auto_weigh_settings(settings);
     drop(config);
     if result.is_ok() {
-        vm.cancel_auto_weigh();
+        vm.cancel_scan_auto_weigh();
     }
     SetConfigResponseDTO { error_text: result.err() }.encrypt(&key.borrow())
 }

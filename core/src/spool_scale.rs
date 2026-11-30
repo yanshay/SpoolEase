@@ -35,13 +35,15 @@ use shared::types::WifiSignal;
 
 use crate::{
     app_config::{AppConfig, ScaleSourceConfig},
-    auto_weigh::{LEGACY_STARTUP_GRACE_MS, Reading},
     hx711_gpio::Hx711Gpio,
+    scale_reading::Reading,
     settings::SPOOL_SCALE_WS_CLIENT_BUFFER_BYTES,
     ssdp::SSDPPubSubChannel,
 };
 
-pub use crate::auto_weigh::ScaleSource;
+pub use crate::scale_reading::ScaleSource;
+
+const LEGACY_STARTUP_GRACE_MS: u64 = 5_000;
 
 pub type ConsoleToScaleChannel = Channel<NoopRawMutex, ConsoleToScale, 5>;
 
@@ -143,7 +145,7 @@ pub struct SpoolScale {
     pub connected_scale: Option<(Option<String>, Ipv4Addr)>,
     pub available_scales: HashSet<(Option<String>, Ipv4Addr)>,
     remote_name_reported: bool,
-    remote_auto_weigh_name: Option<String>,
+    remote_scale_device_name: Option<String>,
 }
 
 pub trait SpoolScaleObserver {
@@ -158,7 +160,7 @@ pub trait SpoolScaleObserver {
     fn on_scale_unknown(&mut self, source: ScaleSource);
     fn on_scale_not_available(&mut self);
     fn on_scale_source_status(&mut self, source: ScaleSource, status: ScaleStatus);
-    fn on_auto_weigh_reading(&mut self, source: ScaleSource, reading: Reading);
+    fn on_scale_reading(&mut self, source: ScaleSource, reading: Reading);
     fn on_remote_scale_name_changed(&mut self, name: Option<&str>);
     fn on_scale_wifi_signal(&mut self, source: ScaleSource, signal: WifiSignal);
     fn on_remote_scale_connected(&mut self);
@@ -179,7 +181,7 @@ impl SpoolScale {
     // Notifications from Console to Scale  ////////////////////////
 
     pub fn calibrate(&mut self, source: ScaleSource, weight: i32) {
-        self.notify_auto_weigh_reading(source, Reading::Unavailable);
+        self.notify_scale_reading(source, Reading::Unavailable);
         match source {
             ScaleSource::Remote => {
                 self.console_to_scale
@@ -454,7 +456,7 @@ impl SpoolScale {
                 assume_empty_at_ms: Instant::now().as_millis() + LEGACY_STARTUP_GRACE_MS,
             },
         };
-        self.notify_auto_weigh_reading(source, reading);
+        self.notify_scale_reading(source, reading);
         self.notify_scale_source_status(source, ScaleStatus::Connected);
         self.publish_effective_state();
     }
@@ -463,7 +465,7 @@ impl SpoolScale {
         let snapshot = self.snapshot_for_mut(source);
         snapshot.state = ScaleUiState::Disconnected;
         snapshot.weight = ScaleWeight::Unknown;
-        self.notify_auto_weigh_reading(source, Reading::Unavailable);
+        self.notify_scale_reading(source, Reading::Unavailable);
         self.notify_scale_source_status(source, ScaleStatus::Disconnected);
         self.publish_effective_state();
     }
@@ -472,7 +474,7 @@ impl SpoolScale {
         let snapshot = self.snapshot_for_mut(source);
         snapshot.state = ScaleUiState::Uncalibrated;
         snapshot.weight = ScaleWeight::Unknown;
-        self.notify_auto_weigh_reading(source, Reading::Unavailable);
+        self.notify_scale_reading(source, Reading::Unavailable);
         self.notify_scale_source_status(source, ScaleStatus::Uncalibrated);
         self.publish_effective_state();
     }
@@ -487,7 +489,7 @@ impl SpoolScale {
         let snapshot = self.snapshot_for_mut(source);
         snapshot.state = ScaleUiState::Loaded;
         snapshot.weight = ScaleWeight::Unstable(weight);
-        self.notify_auto_weigh_reading(source, if weight > 0 { Reading::NewLoad } else { Reading::Unavailable });
+        self.notify_scale_reading(source, if weight > 0 { Reading::NewLoad } else { Reading::Unavailable });
         self.notify_scale_source_status(source, ScaleStatus::Loaded);
         self.publish_effective_state();
     }
@@ -496,7 +498,7 @@ impl SpoolScale {
         let snapshot = self.snapshot_for_mut(source);
         snapshot.state = ScaleUiState::Loaded;
         snapshot.weight = ScaleWeight::Unstable(weight);
-        self.notify_auto_weigh_reading(source, if weight > 0 { Reading::Unstable } else { Reading::Unavailable });
+        self.notify_scale_reading(source, if weight > 0 { Reading::Unstable } else { Reading::Unavailable });
         self.notify_scale_source_status(source, ScaleStatus::Loaded);
         self.publish_effective_state();
     }
@@ -505,7 +507,7 @@ impl SpoolScale {
         let snapshot = self.snapshot_for_mut(source);
         snapshot.state = ScaleUiState::Loaded;
         snapshot.weight = ScaleWeight::Stable(weight);
-        self.notify_auto_weigh_reading(source, Reading::Stable(weight));
+        self.notify_scale_reading(source, Reading::Stable(weight));
         self.notify_scale_source_status(source, ScaleStatus::Loaded);
         self.publish_effective_state();
     }
@@ -514,7 +516,7 @@ impl SpoolScale {
         let snapshot = self.snapshot_for_mut(source);
         snapshot.state = ScaleUiState::Empty;
         snapshot.weight = ScaleWeight::Stable(0);
-        self.notify_auto_weigh_reading(source, Reading::Empty);
+        self.notify_scale_reading(source, Reading::Empty);
         self.notify_scale_source_status(source, ScaleStatus::Empty);
         self.publish_effective_state();
     }
@@ -575,11 +577,11 @@ impl SpoolScale {
                 // }
                 ScaleToConsole::ScaleVersion { version, device_name, reports_empty } => {
                     if reports_empty && self.remote.state == ScaleUiState::Connected {
-                        self.notify_auto_weigh_reading(ScaleSource::Remote, Reading::Unavailable);
+                        self.notify_scale_reading(ScaleSource::Remote, Reading::Unavailable);
                     }
                     if let Some(name) = device_name.filter(|name| !name.trim().is_empty()) {
                         self.remote_name_reported = true;
-                        self.set_remote_auto_weigh_name(Some(name));
+                        self.set_remote_scale_device_name(Some(name));
                     }
                     self.notify_scale_version(&version);
                 }
@@ -609,7 +611,7 @@ impl SpoolScale {
         crate::metrics::increment_scale_disconnect();
 
         self.set_source_disconnected(ScaleSource::Remote);
-        self.set_remote_auto_weigh_name(None);
+        self.set_remote_scale_device_name(None);
     }
 
     pub fn subscribe(&mut self, observer: alloc::rc::Weak<RefCell<dyn SpoolScaleObserver>>) {
@@ -622,25 +624,25 @@ impl SpoolScale {
         if is_active_remote && !self.remote_name_reported {
             // For older firmware, use a discovery announcement observed on this
             // connection, not the optional configured name or an old announcement.
-            self.set_remote_auto_weigh_name(name.clone());
+            self.set_remote_scale_device_name(name.clone());
         }
         self.available_scales.insert((name, ip));
     }
 
-    fn set_remote_auto_weigh_name(&mut self, name: Option<String>) {
-        if self.remote_auto_weigh_name != name {
-            self.remote_auto_weigh_name = name;
+    fn set_remote_scale_device_name(&mut self, name: Option<String>) {
+        if self.remote_scale_device_name != name {
+            self.remote_scale_device_name = name;
             for weak_observer in &self.observers {
                 let observer = weak_observer.upgrade().unwrap();
-                observer.borrow_mut().on_remote_scale_name_changed(self.remote_auto_weigh_name.as_deref());
+                observer.borrow_mut().on_remote_scale_name_changed(self.remote_scale_device_name.as_deref());
             }
         }
     }
 
-    fn notify_auto_weigh_reading(&self, source: ScaleSource, reading: Reading) {
+    fn notify_scale_reading(&self, source: ScaleSource, reading: Reading) {
         for weak_observer in &self.observers {
             let observer = weak_observer.upgrade().unwrap();
-            observer.borrow_mut().on_auto_weigh_reading(source, reading);
+            observer.borrow_mut().on_scale_reading(source, reading);
         }
     }
 
@@ -874,7 +876,7 @@ pub fn init(
         connected_scale: None,
         available_scales: HashSet::new(),
         remote_name_reported: false,
-        remote_auto_weigh_name: None,
+        remote_scale_device_name: None,
     }));
 
     spawner.spawn_heap(monitor_scales_task(spool_scale_rc.clone(), ssdp_pub_sub)).ok();
@@ -987,7 +989,7 @@ pub async fn local_scale_monitor_task(spool_scale_rc: Rc<RefCell<SpoolScale>>, l
                 match read_res {
                     Ok(new_stable_read) => {
                         if new_stable_read < 0 {
-                            spool_scale_rc.borrow().notify_auto_weigh_reading(ScaleSource::Local, Reading::Unavailable);
+                            spool_scale_rc.borrow().notify_scale_reading(ScaleSource::Local, Reading::Unavailable);
                             LoadCellCore::tare(&load_cell).await;
                         } else if new_stable_read.abs() < MIN_LOADED_WEIGHT {
                             spool_scale_rc.borrow_mut().set_source_load_removed(ScaleSource::Local);

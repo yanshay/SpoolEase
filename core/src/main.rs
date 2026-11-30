@@ -15,7 +15,6 @@ mod api_types;
 mod app;
 mod app_config;
 mod app_ota;
-mod auto_weigh;
 mod bambu;
 mod certgen;
 #[allow(dead_code)]
@@ -27,6 +26,8 @@ mod metrics;
 mod my_mqtt;
 mod ota_migration;
 mod printer;
+mod scale_reading;
+mod scan_auto_weigh;
 mod settings;
 mod slicer_ws;
 mod spool_record;

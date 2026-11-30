@@ -10,6 +10,7 @@ export component ControlPanelBase inherits HorizontalLayout {
     in-out property <[string]> message-lines;
     in-out property <StatusType> message-type: StatusType.Normal;
     in-out property <color> message-color: black;
+    in property <length> secondary-message-font-size: 20px;
     in property <color> default-message-background: message-type == StatusType.Success ? green.brighter(1.0) : (message-type == StatusType.Error ? red : white);
     in property <color> message-background: default-message-background;
     in-out property <string> button1-text;
@@ -177,12 +178,12 @@ export component ControlPanelBase inherits HorizontalLayout {
                     vertical-stretch: 1;
                     VerticalLayout {
                         alignment: center;
-                        for message-text in message-lines: Rectangle {
+                        for message-text[index] in message-lines: Rectangle {
                             background: transparent;
                             preferred-height: message-text == "" ? 0px : 30px;
                             if message-text != "": Text {
                                 horizontal-alignment: center;
-                                font-size: 20px;
+                                font-size: index == 0 ? 20px : secondary-message-font-size;
                                 text: message-text;
                                 color: message-color == black ? Utils.contrasting_color(lines-rect.background) : message-color;
                             }
@@ -359,41 +360,42 @@ export component Reading inherits OperationBase {
 
 export component PostAction inherits ControlPanelBase {
     property <bool> showing-scan-result: AppState.user-message == AppState.tag-scanned-message;
-    property <int> auto-weigh-seconds: showing-scan-result ? AppState.auto-weigh-feedback.seconds-left : 0;
-    property <bool> auto-weigh-triggered: showing-scan-result && AppState.auto-weigh-feedback.triggered;
-    property <bool> auto-weigh-active: auto-weigh-seconds > 0 || auto-weigh-triggered;
+    property <int> scan-auto-weigh-seconds: showing-scan-result ? AppState.scan-auto-weigh-feedback.seconds-left : 0;
+    property <bool> scan-auto-weigh-triggered: showing-scan-result && AppState.scan-auto-weigh-feedback.triggered;
+    property <bool> scan-auto-weigh-active: scan-auto-weigh-seconds > 0 || scan-auto-weigh-triggered;
     property <int> scan-result-generation: AppState.scan-result-generation;
 
     message-lines: [AppState.user-message,
-        auto-weigh-triggered ? "Auto Weigh triggered" : auto-weigh-seconds > 0 ? "Auto Weigh available: \{auto-weigh-seconds} s" : ""];
+        scan-auto-weigh-triggered ? "Scan Auto Weigh triggered" : scan-auto-weigh-seconds > 0 ? "Scan Auto Weigh available: \{scan-auto-weigh-seconds} s" : ""];
     message-type: AppState.user-message-type;
-    message-background: auto-weigh-active && !AppState.auto-weigh-feedback.saving ? #e3d4ff : self.default-message-background;
+    secondary-message-font-size: FrameworkState.display-width < 500px ? 18px : 20px;
+    message-background: scan-auto-weigh-active && !AppState.scan-auto-weigh-feedback.saving ? #e3d4ff : self.default-message-background;
     button1-text: "Ok";
     button1-timeout: 10;
-    button1-keep-open-seconds: auto-weigh-seconds;
-    button1-hold-open: auto-weigh-triggered;
+    button1-keep-open-seconds: scan-auto-weigh-seconds;
+    button1-hold-open: scan-auto-weigh-triggered;
 
     changed scan-result-generation => {
         self.button1-timer-count = self.button1-timeout;
     }
 
-    changed auto-weigh-active => {
-        if !root.auto-weigh-active && root.showing-scan-result && self.button1-timer-count == 0 {
+    changed scan-auto-weigh-active => {
+        if !root.scan-auto-weigh-active && root.showing-scan-result && self.button1-timer-count == 0 {
             root.clicked1();
         }
     }
 
     Timer {
         interval: 200ms;
-        running: auto-weigh-active;
+        running: scan-auto-weigh-active;
         triggered => {
-            AppState.auto-weigh-feedback = AppBackend.auto-weigh-feedback();
+            AppState.scan-auto-weigh-feedback = AppBackend.scan-auto-weigh-feedback();
         }
     }
 
     manual-clicked1 => {
         if showing-scan-result {
-            AppBackend.cancel-auto-weigh();
+            AppBackend.cancel-scan-auto-weigh();
         }
     }
     clicked1 => {

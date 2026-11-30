@@ -1,7 +1,7 @@
 use alloc::{rc::Rc, string::String};
 use framework::error;
 
-use crate::auto_weigh::AutoWeigh;
+use crate::scan_auto_weigh::ScanAutoWeigh;
 use crate::spool_record::{FullSpoolRecord, SpoolRecord, SpoolRecordExt};
 use crate::store::Store;
 
@@ -12,7 +12,7 @@ pub struct FilamentStaging {
     // spool_record: Option<SpoolRecord>,
     // spool_record_ext: Option<SpoolRecordExt>,
     origin: StagingOrigin,
-    pub auto_weigh: AutoWeigh,
+    pub scan_auto_weigh: ScanAutoWeigh,
     _store: Rc<Store>,
 }
 
@@ -30,7 +30,7 @@ impl FilamentStaging {
             full_spool_rec: None,
             scanned_tag_id: None,
             origin: StagingOrigin::Empty,
-            auto_weigh: AutoWeigh::default(),
+            scan_auto_weigh: ScanAutoWeigh::default(),
             _store: store.clone(),
         }
     }
@@ -41,7 +41,7 @@ impl FilamentStaging {
     }
 
     pub fn clear(&mut self) {
-        self.auto_weigh.cancel();
+        self.scan_auto_weigh.cancel();
         self.full_spool_rec = None;
         self.scanned_tag_id = None;
         self.origin = StagingOrigin::Empty;
@@ -66,7 +66,7 @@ impl FilamentStaging {
         }
     }
     pub fn set_spool_record(&mut self, spool_rec: SpoolRecord, origin: StagingOrigin) {
-        self.auto_weigh.cancel();
+        self.scan_auto_weigh.cancel();
         // if let Some(tag_info) = &mut self.tag_info {
         //     tag_info.id = Some(spool_rec.id.clone());
         // }
@@ -80,7 +80,7 @@ impl FilamentStaging {
 
     pub fn set_scanned_tag_id(&mut self, scanned_tag_id: Option<String>) {
         if self.scanned_tag_id != scanned_tag_id {
-            self.auto_weigh.cancel();
+            self.scan_auto_weigh.cancel();
         }
         self.scanned_tag_id = scanned_tag_id;
     }
