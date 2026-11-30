@@ -2951,8 +2951,9 @@ impl ViewModel {
     fn ui_auto_weigh_feedback(feedback: Feedback) -> crate::app::AutoWeighFeedback {
         match feedback {
             Feedback::Idle => crate::app::AutoWeighFeedback::default(),
-            Feedback::Available(seconds) => crate::app::AutoWeighFeedback { seconds_left: seconds as i32, triggered: false },
-            Feedback::Triggered => crate::app::AutoWeighFeedback { seconds_left: 0, triggered: true },
+            Feedback::Available(seconds) => crate::app::AutoWeighFeedback { seconds_left: seconds as i32, ..Default::default() },
+            Feedback::Triggered => crate::app::AutoWeighFeedback { triggered: true, ..Default::default() },
+            Feedback::Saving => crate::app::AutoWeighFeedback { triggered: true, saving: true, ..Default::default() },
         }
     }
 
@@ -3351,9 +3352,15 @@ impl ViewModel {
             .weigh_spool(&spool_id, weight_current, weight_new, || {
                 let WeighTrigger::Auto(pending) = trigger else { return true };
                 let vm = view_model.borrow();
-                let mut staging = vm.filament_staging.borrow_mut();
-                staging.spool_rec().is_some_and(|spool_rec| spool_rec.id == spool_id)
-                    && staging.auto_weigh.take_ready(pending, Instant::now().as_millis())
+                let ready = {
+                    let mut staging = vm.filament_staging.borrow_mut();
+                    staging.spool_rec().is_some_and(|spool_rec| spool_rec.id == spool_id)
+                        && staging.auto_weigh.take_ready(pending, Instant::now().as_millis())
+                };
+                if ready {
+                    vm.ui_weak.unwrap().global::<crate::app::AppState>().set_auto_weigh_feedback(Self::ui_auto_weigh_feedback(Feedback::Saving));
+                }
+                ready
             })
             .await;
         if let WeighTrigger::Auto(pending) = trigger {

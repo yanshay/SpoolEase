@@ -10,6 +10,8 @@ export component ControlPanelBase inherits HorizontalLayout {
     in-out property <[string]> message-lines;
     in-out property <StatusType> message-type: StatusType.Normal;
     in-out property <color> message-color: black;
+    in property <color> default-message-background: message-type == StatusType.Success ? green.brighter(1.0) : (message-type == StatusType.Error ? red : white);
+    in property <color> message-background: default-message-background;
     in-out property <string> button1-text;
     in-out property <string> button2-text;
     callback clicked1;
@@ -164,7 +166,7 @@ export component ControlPanelBase inherits HorizontalLayout {
         }
 
         lines-rect := Rectangle {
-            background: message-type == StatusType.Success ? green.brighter(1.0) : (message-type == StatusType.Error ? red : white);
+            background: message-background;
             preferred-width: FrameworkState.display-width;
             border-width: text-border-width;
             border-color: black;
@@ -365,6 +367,7 @@ export component PostAction inherits ControlPanelBase {
     message-lines: [AppState.user-message,
         auto-weigh-triggered ? "Auto Weigh triggered" : auto-weigh-seconds > 0 ? "Auto Weigh available: \{auto-weigh-seconds} s" : ""];
     message-type: AppState.user-message-type;
+    message-background: auto-weigh-active && !AppState.auto-weigh-feedback.saving ? #e3d4ff : self.default-message-background;
     button1-text: "Ok";
     button1-timeout: 10;
     button1-keep-open-seconds: auto-weigh-seconds;

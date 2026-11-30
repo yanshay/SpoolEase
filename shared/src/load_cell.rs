@@ -9,6 +9,9 @@ use embassy_sync::watch::Watch;
 use embassy_time::{Duration, Timer};
 use framework::error;
 
+mod loaded_weight;
+pub use loaded_weight::LoadedWeight;
+
 type ReadWaiter = GreedySemaphore<NoopRawMutex>;
 
 type ChangeWaiter = Watch<NoopRawMutex, i32, 5>;
@@ -28,7 +31,7 @@ pub enum LoadCellState {
     Uncalibrated,
     Unknown,
     Empty,
-    Loaded(i32, i32), // Stable-read, Unstable-read
+    Loaded(LoadedWeight),
 }
 
 pub struct LoadCell {

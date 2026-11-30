@@ -50,6 +50,7 @@ pub enum Feedback {
     Idle,
     Available(u64),
     Triggered,
+    Saving,
 }
 
 struct Attempt {
@@ -92,7 +93,7 @@ impl AutoWeigh {
             }
             Phase::Settling(_) if now_ms < attempt.deadline_ms => Feedback::Triggered,
             Phase::Queued(_, _) if now_ms <= attempt.deadline_ms => Feedback::Triggered,
-            Phase::Saving(_) => Feedback::Triggered,
+            Phase::Saving(_) => Feedback::Saving,
             _ => Feedback::Idle,
         }
     }
@@ -241,8 +242,9 @@ mod tests {
         let ready = weigh.observe(Local, Reading::Stable(600), 10_200).unwrap();
         assert_eq!(weigh.feedback(10_200), Feedback::Triggered);
         assert!(weigh.take_ready(ready, 10_201));
+        assert_eq!(weigh.feedback(10_201), Feedback::Saving);
         weigh.observe(Local, Reading::Empty, 14_000);
-        assert_eq!(weigh.feedback(14_000), Feedback::Triggered);
+        assert_eq!(weigh.feedback(14_000), Feedback::Saving);
         assert!(weigh.finish_save(ready));
         assert_eq!(weigh.feedback(14_001), Feedback::Idle);
     }

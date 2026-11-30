@@ -26,7 +26,7 @@ use esp_hal::gpio::AnyPin;
 use framework::{debug, error, framework_web_app::encrypt, info, mk_static, prelude::*, term_error, term_info, utils::random_u32, warn};
 use hashbrown::HashSet;
 use serde::{Deserialize, Serialize};
-use shared::load_cell::{LoadCell as LoadCellCore, LoadCellState, MIN_LOADED_WEIGHT};
+use shared::load_cell::{LoadCell as LoadCellCore, LoadCellState, LoadedWeight, MIN_LOADED_WEIGHT};
 use shared::scale::{ConsoleToScale, OtaProgressUpdate, ScaleToConsole};
 use shared::types::WifiSignal;
 // Legacy scale-side G-code analysis path is obsolete in this console version.
@@ -968,7 +968,7 @@ pub async fn local_scale_monitor_task(spool_scale_rc: Rc<RefCell<SpoolScale>>, l
                 let unstable_read = load_cell_reader.read_stable().await;
                 if unstable_read > MIN_LOADED_WEIGHT {
                     spool_scale_rc.borrow_mut().set_source_loaded(ScaleSource::Local, unstable_read);
-                    load_cell_state = LoadCellState::Loaded(0, unstable_read);
+                    load_cell_state = LoadCellState::Loaded(LoadedWeight::Unstable(unstable_read));
                 } else {
                     load_cell_state = LoadCellState::Empty;
                     spool_scale_rc.borrow_mut().set_source_load_removed(ScaleSource::Local);
@@ -978,12 +978,11 @@ pub async fn local_scale_monitor_task(spool_scale_rc: Rc<RefCell<SpoolScale>>, l
                 let unstable_read = load_cell_reader.read_changed(0).await;
                 if unstable_read > MIN_LOADED_WEIGHT {
                     spool_scale_rc.borrow_mut().set_source_loaded(ScaleSource::Local, unstable_read);
-                    // this is an unstable read, so updating only that
-                    load_cell_state = LoadCellState::Loaded(0, unstable_read);
+                    load_cell_state = LoadCellState::Loaded(LoadedWeight::Unstable(unstable_read));
                 }
                 Timer::after_millis(250).await;
             }
-            LoadCellState::Loaded(last_stable_read, last_unstable_read) => {
+            LoadCellState::Loaded(weight) => {
                 let read_res = with_timeout(Duration::from_millis(500), load_cell_reader.read_stable()).await;
                 match read_res {
                     Ok(new_stable_read) => {
@@ -993,21 +992,21 @@ pub async fn local_scale_monitor_task(spool_scale_rc: Rc<RefCell<SpoolScale>>, l
                         } else if new_stable_read.abs() < MIN_LOADED_WEIGHT {
                             spool_scale_rc.borrow_mut().set_source_load_removed(ScaleSource::Local);
                             load_cell_state = LoadCellState::Empty;
-                        } else if new_stable_read != last_stable_read || new_stable_read != last_unstable_read {
+                        } else if let Some(stable) = weight.stable_update(new_stable_read) {
                             spool_scale_rc
                                 .borrow_mut()
                                 .set_source_load_changed_stable(ScaleSource::Local, new_stable_read);
-                            load_cell_state = LoadCellState::Loaded(new_stable_read, new_stable_read)
+                            load_cell_state = LoadCellState::Loaded(stable);
                         }
                     }
                     Err(_timeout_err) => {
-                        if let Some(new_unstable_read) = load_cell_reader.try_read_changed(last_unstable_read)
+                        if let Some(new_unstable_read) = load_cell_reader.try_read_changed(weight.grams())
                             && new_unstable_read.abs() >= MIN_LOADED_WEIGHT
                         {
                             spool_scale_rc
                                 .borrow_mut()
                                 .set_source_load_changed_unstable(ScaleSource::Local, new_unstable_read);
-                            load_cell_state = LoadCellState::Loaded(last_stable_read, new_unstable_read);
+                            load_cell_state = LoadCellState::Loaded(LoadedWeight::Unstable(new_unstable_read));
                         }
                     }
                 }
