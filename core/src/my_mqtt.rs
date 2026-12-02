@@ -557,7 +557,7 @@ pub async fn generic_mqtt_task<
             Err(e) => {
                 term_error!("[{}] Unexpected error during mqtt subscribe {:?}", printer_log_id, e);
                 if matches!(e, MyMqttError::Eof) {
-                    term_error!("[{}] Likely wrong access code");
+                    term_error!("[{}] Likely wrong access code", printer_log_id);
                     Timer::after(Duration::from_millis(4500)).await; // extra wait in this case
                 }
                 Timer::after(Duration::from_millis(500)).await;

@@ -2137,8 +2137,8 @@ dependencies = [
 
 [[package]]
 name = "esp-hal-app-framework"
-version = "0.7.6"
-source = "git+https://github.com/yanshay/esp-hal-app/?tag=0.7.6#9069eff74c5879fbead21475a68ea98e77704d2a"
+version = "0.7.7"
+source = "git+https://github.com/yanshay/esp-hal-app/?tag=0.7.7#402c3cd27d7efb954efb0bb73c4b8a648875ca55"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2216,7 +2216,7 @@ dependencies = [
 [[package]]
 name = "esp-hal-app-framework-macros"
 version = "0.1.0"
-source = "git+https://github.com/yanshay/esp-hal-app/?tag=0.7.6#9069eff74c5879fbead21475a68ea98e77704d2a"
+source = "git+https://github.com/yanshay/esp-hal-app/?tag=0.7.7#402c3cd27d7efb954efb0bb73c4b8a648875ca55"
 dependencies = [
  "flate2",
  "proc-macro2",
