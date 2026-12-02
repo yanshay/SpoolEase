@@ -122,6 +122,9 @@ impl BambuLabTag {
             })
             .unwrap_or(("", String::new()));
 
+        let mut colors_rgba_for_compare: Vec<_> = colors_rgba.iter().map(|s| s.to_ascii_uppercase()).collect();
+        colors_rgba_for_compare.sort();
+
         let color_name = BAMBU_COLOR_NAMES
             .lines()
             .find_map(|line| {
@@ -133,12 +136,8 @@ impl BambuLabTag {
 
                 let colors = s.next()?;
                 // make sure lists are exactly the same (except for order)
-                let mut color_name_colors: Vec<&str> = colors.split('/').collect();
+                let mut color_name_colors: Vec<_> = colors.split('/').map(|s| s.to_ascii_uppercase()).collect();
                 color_name_colors.sort();
-
-                let mut colors_rgba_for_compare = colors_rgba.clone();
-                colors_rgba_for_compare.sort();
-                let colors_rgba_for_compare: Vec<&str> = colors_rgba_for_compare.iter().map(|s| s.as_str()).collect();
 
                 let full_match = colors_rgba_for_compare == color_name_colors;
 

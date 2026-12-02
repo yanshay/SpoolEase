@@ -2652,7 +2652,7 @@ impl ViewModel {
     }
 
     fn bambu_filament_color_name(slicer_filament: &str, color_codes: &[String]) -> String {
-        let mut colors_rgba_for_compare = color_codes.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+        let mut colors_rgba_for_compare = color_codes.iter().map(|s| s.to_ascii_uppercase()).collect::<Vec<_>>();
         colors_rgba_for_compare.sort();
         BAMBU_COLOR_NAMES
             .lines()
@@ -2664,7 +2664,7 @@ impl ViewModel {
                 }
 
                 let colors = s.next()?;
-                let mut color_name_colors = colors.split('/').collect::<Vec<_>>();
+                let mut color_name_colors = colors.split('/').map(|s| s.to_ascii_uppercase()).collect::<Vec<_>>();
                 color_name_colors.sort();
 
                 if colors_rgba_for_compare != color_name_colors {
