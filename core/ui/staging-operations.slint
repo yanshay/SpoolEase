@@ -92,7 +92,7 @@ component OperationSelectionStep inherits Rectangle {
                     enabled: AppState.can-quick-weight();
                     text: "Quick Weigh";
                     clicked => {
-                        AppBackend.set-spool-weight(AppState.spool-staging-info.spool-record.id, AppState.spool-scale-weight, -1, false);
+                        AppBackend.set-spool-weight(AppState.spool-staging-info.spool-record.id, AppState.spool-scale-weight, -1, false, true);
                     }
                 }
 
@@ -276,6 +276,7 @@ component MarkEmptyConfirmStep inherits Rectangle {
                     AppState.spool-staging-info.spool-record.id,
                     AppState.spool-staging-info.spool-record.weight-core,
                     -1,
+                    false,
                     false,
                 );
             }

@@ -161,6 +161,7 @@ pub trait SpoolScaleObserver {
     fn on_scale_load_changed_stable(&mut self, source: ScaleSource, weight: i32);
     fn on_scale_load_changed_unstable(&mut self, source: ScaleSource, weight: i32);
     fn on_scale_load_removed(&mut self, source: ScaleSource);
+    fn on_scale_source_unloaded(&mut self, source: ScaleSource);
     fn on_scale_raw_samples_avg(&mut self, source: ScaleSource, raw_data: i32);
     fn on_scale_connected(&mut self, source: ScaleSource);
     fn on_scale_disconnected(&mut self, source: ScaleSource);
@@ -175,7 +176,7 @@ pub trait SpoolScaleObserver {
     fn on_term_text(&mut self, text: &str);
     fn on_tag_status(&mut self, status: &shared::spool_tag::Status);
     fn on_pn532_status(&mut self, status: bool);
-    fn on_button_pressed(&mut self, scale_weight: ScaleWeight) -> Option<bool>;
+    fn on_button_pressed(&mut self, source: Option<ScaleSource>, scale_weight: ScaleWeight) -> Option<bool>;
     // Legacy scale-side G-code analysis observer callbacks:
     // fn on_gcode_analysis(&mut self, job_number: i32, printer_index: usize, gcode_analysis: FilamentUsage);
     // fn on_gcode_analysis_failed(&mut self, job_number: i32, printer_index: usize);
@@ -525,8 +526,16 @@ impl SpoolScale {
 
     fn set_source_load_removed(&mut self, source: ScaleSource) {
         let snapshot = self.snapshot_for_mut(source);
+        let was_loaded = snapshot.state == ScaleUiState::Loaded;
         snapshot.state = ScaleUiState::Empty;
         snapshot.weight = ScaleWeight::Stable(0);
+        // This source may no longer be the one shown in the UI.
+        if was_loaded {
+            for weak_observer in self.observers.iter() {
+                let observer = weak_observer.upgrade().unwrap();
+                observer.borrow_mut().on_scale_source_unloaded(source);
+            }
+        }
         self.notify_scale_reading(source, Reading::Empty);
         self.notify_scale_source_status(source, ScaleStatus::Empty);
         self.publish_effective_state();
@@ -794,7 +803,7 @@ impl SpoolScale {
     pub fn notify_button_pressed(&mut self) {
         for weak_observer in self.observers.iter() {
             let observer = weak_observer.upgrade().unwrap();
-            let observer_immediate_response = observer.borrow_mut().on_button_pressed(self.weight);
+            let observer_immediate_response = observer.borrow_mut().on_button_pressed(self.effective.source, self.weight);
             if let Some(success) = observer_immediate_response {
                 self.button_response(success);
             }

@@ -994,15 +994,16 @@ impl ViewModel {
         });
 
         let moved_view_model = self.view_model.clone().unwrap();
-        ui_app_backend.on_set_spool_weight(move |spool_id, weight_current, weight_new, final_step| {
+        ui_app_backend.on_set_spool_weight(move |spool_id, weight_current, weight_new, final_step, from_scale| {
             let vm = moved_view_model.borrow();
             vm.cancel_scan_auto_weigh();
+            let source = if from_scale { vm.spool_scale_model.borrow().effective_state().source } else { None };
             let _ = vm.dispatch_async_task(AppAsyncTaskRequest::SetSpoolWeight {
                 spool_id: spool_id.into(),
                 weight_current,
                 weight_new,
                 final_step,
-                trigger: WeighTrigger::Console,
+                trigger: WeighTrigger::Console(source),
             });
         });
 
@@ -3012,7 +3013,7 @@ impl ViewModel {
         let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
     }
 
-    pub fn update_spool_weight_from_button(&self, scale_weight: ScaleWeight) -> Option<bool> {
+    fn update_spool_weight_from_button(&self, source: Option<ScaleSource>, scale_weight: ScaleWeight) -> Option<bool> {
         self.cancel_scan_auto_weigh();
         if self.filament_staging.borrow().full_spool_rec().is_some() {
             match scale_weight {
@@ -3033,7 +3034,7 @@ impl ViewModel {
                             weight_current: weight,
                             weight_new: -1,
                             final_step: false,
-                            trigger: WeighTrigger::ScaleButton,
+                            trigger: WeighTrigger::ScaleButton(source),
                         });
                         Some(true)
                     } else {
@@ -3360,7 +3361,7 @@ impl ViewModel {
         let store = view_model.borrow().store.clone();
         let saved = store
             .weigh_spool(&spool_id, weight_current, weight_new, || {
-                let WeighTrigger::ScanAutoWeigh(pending) = trigger else { return true };
+                let WeighTrigger::ScanAutoWeigh { pending, .. } = trigger else { return true };
                 let vm = view_model.borrow();
                 let ready = {
                     let mut staging = vm.filament_staging.borrow_mut();
@@ -3376,7 +3377,7 @@ impl ViewModel {
                 ready
             })
             .await;
-        if let WeighTrigger::ScanAutoWeigh(pending) = trigger {
+        if let WeighTrigger::ScanAutoWeigh { pending, .. } = trigger {
             let vm = view_model.borrow();
             if vm.filament_staging.borrow_mut().scan_auto_weigh.finish_save(pending) {
                 vm.ui_weak
@@ -3395,7 +3396,16 @@ impl ViewModel {
                 }
                 let ui = vm.ui_weak.unwrap();
                 let ui_app_state = ui.global::<crate::app::AppState>();
-                ui_app_state.invoke_updated_spool_weight(spool_id.into(), matches!(trigger, WeighTrigger::Console));
+                let source = match trigger {
+                    WeighTrigger::Console(source) | WeighTrigger::ScaleButton(source) => source,
+                    WeighTrigger::ScanAutoWeigh { source, .. } => Some(source),
+                };
+                ui_app_state.invoke_updated_spool_weight(
+                    spool_id.into(),
+                    matches!(trigger, WeighTrigger::Console(_)),
+                    source.is_some(),
+                    Self::ui_scale_source(source.unwrap_or(ScaleSource::Local)),
+                );
             }
             Ok(None) => (),
             Err(err) => {
@@ -4302,6 +4312,9 @@ impl SpoolTagObserver for ViewModel {
         let ui = self.ui_weak.clone();
         let ui_handle = ui.unwrap();
         let ui_app_state = ui_handle.global::<crate::app::AppState>();
+        if matches!(status, Status::FoundTagNowReading) {
+            ui_app_state.invoke_dismiss_message_box_on_activity();
+        }
         if ui_app_state.get_control_state() == crate::app::ControlState::NewTagScan {
             let page = ui_app_state.get_new_tag_scan_page();
             if page == crate::app::NewTagScanPage::DefinitionSecondTag {
@@ -4706,6 +4719,13 @@ impl SpoolScaleObserver for ViewModel {
         self.update_calibration_status_if_selected(source, ScaleStatus::Empty);
     }
 
+    fn on_scale_source_unloaded(&mut self, source: ScaleSource) {
+        self.ui_weak
+            .unwrap()
+            .global::<crate::app::AppState>()
+            .invoke_dismiss_message_box_on_unload(Self::ui_scale_source(source));
+    }
+
     fn on_scale_raw_samples_avg(&mut self, source: ScaleSource, raw_data: i32) {
         let ui = self.ui_weak.unwrap();
         let ui_app_state = ui.global::<crate::app::AppState>();
@@ -4786,7 +4806,7 @@ impl SpoolScaleObserver for ViewModel {
                     weight_current: pending.weight,
                     weight_new: -1,
                     final_step: false,
-                    trigger: WeighTrigger::ScanAutoWeigh(pending),
+                    trigger: WeighTrigger::ScanAutoWeigh { source, pending },
                 })
                 .is_err()
         {
@@ -4834,8 +4854,9 @@ impl SpoolScaleObserver for ViewModel {
         }
     }
 
-    fn on_button_pressed(&mut self, scale_weight: ScaleWeight) -> Option<bool> {
-        self.update_spool_weight_from_button(scale_weight)
+    fn on_button_pressed(&mut self, source: Option<ScaleSource>, scale_weight: ScaleWeight) -> Option<bool> {
+        self.ui_weak.unwrap().global::<crate::app::AppState>().invoke_dismiss_message_box_on_activity();
+        self.update_spool_weight_from_button(source, scale_weight)
     }
 
     fn on_scale_version(&mut self, scale_version: &str) {
@@ -5451,9 +5472,9 @@ enum UnlinkTagMode {
 
 #[derive(Debug, Clone, Copy)]
 enum WeighTrigger {
-    Console,
-    ScaleButton,
-    ScanAutoWeigh(PendingScanAutoWeigh),
+    Console(Option<ScaleSource>),
+    ScaleButton(Option<ScaleSource>),
+    ScanAutoWeigh { source: ScaleSource, pending: PendingScanAutoWeigh },
 }
 
 #[derive(Debug, Clone)]

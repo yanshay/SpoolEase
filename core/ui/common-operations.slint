@@ -108,11 +108,11 @@ export component UpdateWeightPage inherits Rectangle {
             }
             next-clicked => {
                 if root.update-weight-select == UpdateWeightSelect.UsedKeepNew {
-                    AppBackend.set-spool-weight(root.spool-id, AppState.spool-scale-weight, -1, final-step);
+                    AppBackend.set-spool-weight(root.spool-id, AppState.spool-scale-weight, -1, final-step, true);
                 } else if root.update-weight-select == UpdateWeightSelect.Unused {
-                    AppBackend.set-spool-weight(root.spool-id, AppState.spool-scale-weight, AppState.spool-scale-weight, final-step);
+                    AppBackend.set-spool-weight(root.spool-id, AppState.spool-scale-weight, AppState.spool-scale-weight, final-step, true);
                 } else if root.update-weight-select == UpdateWeightSelect.UsedClearNew {
-                    AppBackend.set-spool-weight(root.spool-id, AppState.spool-scale-weight, 0, final-step);
+                    AppBackend.set-spool-weight(root.spool-id, AppState.spool-scale-weight, 0, final-step, true);
                 }
                 root.after-next-clicked();
             }

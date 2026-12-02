@@ -221,7 +221,7 @@ export global AppBackend {
     callback link-tag-to-tagged-spool-id(tag_id: string, tag_type: string, spool-id: string, final-step: bool);
     callback unlink-spool-from-all-tags(spool-id: string);
     callback unlink-scanned-tag-from-spool(spool-id: string);
-    callback set-spool-weight(spool-id: string, weight_current: int, weight_new: int, final-step: bool);
+    callback set-spool-weight(spool-id: string, weight_current: int, weight_new: int, final-step: bool, from-scale: bool);
     callback cancel-scan-auto-weigh();
     callback scan-auto-weigh-feedback() -> ScanAutoWeighFeedback;
     pure callback recently_added_spool_id_if_untagged() -> string;
@@ -348,6 +348,8 @@ export global AppState {
     in-out property <string> message-box-text2;
     in-out property <StatusType> message-box-type;
     in-out property <int> message-box-timeout;
+    property <bool> message-box-dismiss-on-unload;
+    property <SpoolScaleSource> message-box-weighed-on;
     in-out property <image> title-checkerboard-bg;
     in-out property <image> color-checkerboard-bg;
     in-out property <image> ams-color-checkerboard-bg;
@@ -613,6 +615,7 @@ export global AppState {
         self.message-box-text2 = text2;
         self.message-box-type = type;
         self.message-box-timeout = (timeout == -1 ? 10 : timeout);
+        self.message-box-dismiss-on-unload = false;
     }
 
     public function hide-message-box() {
@@ -621,6 +624,19 @@ export global AppState {
         self.message-box-text2 = "";
         self.message-box-type = StatusType.Normal;
         self.message-box-timeout = 0;
+        self.message-box-dismiss-on-unload = false;
+    }
+
+    public function dismiss-message-box-on-activity() {
+        if self.message-box-timeout > 0 && self.message-box-type != StatusType.Error {
+            self.hide-message-box();
+        }
+    }
+
+    public function dismiss-message-box-on-unload(source: SpoolScaleSource) {
+        if self.message-box-dismiss-on-unload && self.message-box-weighed-on == source {
+            self.dismiss-message-box-on-activity();
+        }
     }
 
     public function initialization_completed() {
@@ -679,8 +695,12 @@ export global AppState {
         }
     }
 
-    public function updated-spool-weight(spool-id: string, return-to-ready: bool) {
-        self.show-message-box("Inventory Notice", "Updated Spool \{spool-id} Weight", "", StatusType.Success, -1);
+    public function updated-spool-weight(spool-id: string, return-to-ready: bool, weighed-on-scale: bool, source: SpoolScaleSource) {
+        if self.message-box-timeout != -2 {
+            self.show-message-box("Inventory Notice", "Updated Spool \{spool-id} Weight", "", StatusType.Success, -1);
+            self.message-box-dismiss-on-unload = weighed-on-scale;
+            self.message-box-weighed-on = source;
+        }
         if return-to-ready && (self.control-state == ControlState.StagingSelected || self.control-state == ControlState.NewTagScan) {
             self.control-state = ControlState.Ready;
         }

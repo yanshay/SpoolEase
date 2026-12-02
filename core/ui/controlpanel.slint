@@ -152,7 +152,7 @@ export component ControlPanelBase inherits HorizontalLayout {
                     height: parent.height + 2 * vertical-padding;
                     clicked => {
                         if AppState.can-quick-weight() {
-                            AppBackend.set-spool-weight(AppState.spool-staging-info.spool-record.id, AppState.spool-scale-weight, -1, false);
+                            AppBackend.set-spool-weight(AppState.spool-staging-info.spool-record.id, AppState.spool-scale-weight, -1, false, true);
                         }
                     }
                 }
