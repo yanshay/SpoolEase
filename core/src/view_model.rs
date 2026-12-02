@@ -86,9 +86,10 @@ const TITLE_CHECKER_DARK: (u8, u8, u8, u8) = (204, 204, 204, 255);
 enum ControlPanelPillId {
     Wifi,
     ScaleWifi,
+    NoTime,
 }
 
-const CONTROL_PANEL_PILL_ORDER: [ControlPanelPillId; 2] = [ControlPanelPillId::Wifi, ControlPanelPillId::ScaleWifi];
+const CONTROL_PANEL_PILL_ORDER: [ControlPanelPillId; 3] = [ControlPanelPillId::Wifi, ControlPanelPillId::ScaleWifi, ControlPanelPillId::NoTime];
 
 fn scale_version_is_newer(available: &str, installed: &str) -> bool {
     match (semver::Version::parse(available), semver::Version::parse(installed)) {
@@ -207,6 +208,7 @@ pub struct ViewModel {
     pub scale_version: Option<String>,
     remote_scale_device_name: Option<String>,
     scan_auto_weigh_settle_timer: slint::Timer,
+    no_time_pill_timer: slint::Timer,
     control_panel_pills: RefCell<HashMap<ControlPanelPillId, crate::app::ScrollPill>>,
     storage_search: RefCell<StorageSearchSession>,
 }
@@ -555,6 +557,7 @@ impl ViewModel {
             scale_version: None,
             remote_scale_device_name: None,
             scan_auto_weigh_settle_timer: slint::Timer::default(),
+            no_time_pill_timer: slint::Timer::default(),
             control_panel_pills: RefCell::new(HashMap::new()),
             storage_search: RefCell::default(),
         };
@@ -596,6 +599,32 @@ impl ViewModel {
         if self.control_panel_pills.borrow_mut().remove(&id).is_some() {
             self.refresh_control_panel_pills();
         }
+    }
+
+    fn init_no_time_pill(&self) {
+        if store_safe_time_now().is_some() {
+            return;
+        }
+
+        self.set_control_panel_pill(
+            ControlPanelPillId::NoTime,
+            crate::app::ScrollPill {
+                text: "No Time".into(),
+                background: Self::pill_color(0xD32F2F),
+                foreground: Self::pill_color(0xFFFFFF),
+            },
+        );
+
+        let view_model = Rc::downgrade(self.view_model.as_ref().unwrap());
+        self.no_time_pill_timer.start(slint::TimerMode::Repeated, core::time::Duration::from_secs(1), move || {
+            if store_safe_time_now().is_some()
+                && let Some(view_model) = view_model.upgrade()
+            {
+                let vm = view_model.borrow();
+                vm.remove_control_panel_pill(ControlPanelPillId::NoTime);
+                vm.no_time_pill_timer.stop();
+            }
+        });
     }
 
     fn wifi_signal_from_framework(signal: WifiSignalState) -> WifiSignal {
@@ -1145,6 +1174,8 @@ impl ViewModel {
     }
 
     pub fn init_app_stuff(&mut self) {
+        self.init_no_time_pill();
+
         self.framework
             .borrow()
             .spawner
