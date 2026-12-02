@@ -1259,7 +1259,17 @@ impl ViewModel {
             moved_spool_scale_model.borrow_mut().calibrate(source, weight);
         });
 
-        let calibration_source = if self.app_config.borrow().local_scale_available() {
+        let (local_can_calibrate, remote_status) = {
+            let scales = self.spool_scale_model.borrow();
+            (
+                scales.source_state(ScaleSource::Local).state.can_calibrate(),
+                scales.source_state(ScaleSource::Remote).state,
+            )
+        };
+        ui_app_state.set_local_scale_can_calibrate(local_can_calibrate);
+        ui_app_state.set_remote_scale_can_calibrate(remote_status.can_calibrate());
+        ui_app_state.set_remote_scale_calibration_disconnected(remote_status == ScaleStatus::Disconnected);
+        let calibration_source = if local_can_calibrate {
             ScaleSource::Local
         } else {
             ScaleSource::Remote
@@ -2372,11 +2382,7 @@ impl ViewModel {
                 .map_err(|_| "Could not queue console update".to_string()),
             "scale" => {
                 let scale = self.spool_scale_model.borrow();
-                let status = scale.source_state(spool_scale::ScaleSource::Remote).state;
-                if matches!(
-                    status,
-                    spool_scale::ScaleStatus::NotAvailable | spool_scale::ScaleStatus::Unknown | spool_scale::ScaleStatus::Disconnected
-                ) {
+                if !scale.remote_device_connected {
                     return Err("Remote scale is not connected".to_string());
                 }
                 if self.app_config.borrow().scale_encryption_key.borrow().is_empty() {
@@ -4752,11 +4758,13 @@ impl SpoolScaleObserver for ViewModel {
 
     fn on_scale_source_status(&mut self, source: ScaleSource, status: ScaleStatus) {
         self.update_calibration_status_if_selected(source, status);
-        if source == ScaleSource::Remote {
-            match status {
-                ScaleStatus::Connected => self.update_scale_wifi_signal_pill(WifiSignal::ConnectedNoSignal),
-                ScaleStatus::Disconnected | ScaleStatus::NotAvailable => self.remove_control_panel_pill(ControlPanelPillId::ScaleWifi),
-                _ => (),
+        let ui = self.ui_weak.unwrap();
+        let ui_app_state = ui.global::<crate::app::AppState>();
+        match source {
+            ScaleSource::Local => ui_app_state.set_local_scale_can_calibrate(status.can_calibrate()),
+            ScaleSource::Remote => {
+                ui_app_state.set_remote_scale_can_calibrate(status.can_calibrate());
+                ui_app_state.set_remote_scale_calibration_disconnected(status == ScaleStatus::Disconnected);
             }
         }
     }

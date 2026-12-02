@@ -1,7 +1,7 @@
 import { MyText, MyButton, Title } from "framework/widgets.slint";
 import { SettingsButton } from "framework/settings.slint";
 import { ScaleCalibration } from "scale-calibration.slint";
-import { AppBackend, AppState, SpoolScaleState } from "app.slint";
+import { AppBackend, AppState, SpoolScaleSource, SpoolScaleState } from "app.slint";
 import { Settings } from "framework/settings.slint";
 
 enum AppSettingsState {
@@ -82,9 +82,10 @@ export component AppSettings inherits Settings {
 
         SettingsButton {
             text: "Calibrate Scale";
-            enabled: AppState.local-scale-configured || AppState.remote-scale-configured;
+            enabled: AppState.local-scale-can-calibrate || AppState.remote-scale-can-calibrate || AppState.remote-scale-calibration-disconnected;
             clicked => {
                 AppBackend.cancel-scan-auto-weigh();
+                AppBackend.select-calibration-scale-source(AppState.local-scale-can-calibrate ? SpoolScaleSource.Local : SpoolScaleSource.Remote);
                 root.state = AppSettingsState.ScaleCalibration;
             }
         }

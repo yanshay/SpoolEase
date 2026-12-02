@@ -313,6 +313,20 @@ mod tests {
     }
 
     #[test]
+    fn nfc_only_remote_does_not_arm_auto_weigh_but_local_scale_can() {
+        let mut weigh = ScanAutoWeigh::default();
+        weigh.observe(Remote, Reading::LegacyStartup { assume_empty_at_ms: 5000 }, 0);
+        weigh.observe(Remote, Reading::Unavailable, 100);
+        weigh.arm(6000, 3000, [false, true]);
+        assert_eq!(weigh.feedback(6000), Feedback::Idle);
+
+        weigh.observe(Local, Reading::Empty, 6100);
+        weigh.arm(6100, 3000, [true, true]);
+        weigh.observe(Local, Reading::NewLoad, 6300);
+        assert!(weigh.observe(Local, Reading::Stable(600), 7000).is_some());
+    }
+
+    #[test]
     fn stale_queue_item_cannot_consume_new_attempt() {
         let mut weigh = ScanAutoWeigh::default();
         weigh.observe(Local, Reading::Empty, 0);

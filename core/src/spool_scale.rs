@@ -100,6 +100,12 @@ impl From<ScaleUiState> for ScaleStatus {
     }
 }
 
+impl ScaleStatus {
+    pub fn can_calibrate(self) -> bool {
+        matches!(self, Self::Connected | Self::Uncalibrated | Self::Empty | Self::Loaded)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectiveScaleState {
     pub source: Option<ScaleSource>,
@@ -144,6 +150,8 @@ pub struct SpoolScale {
     console_to_scale: &'static ConsoleToScaleChannel,
     pub connected_scale: Option<(Option<String>, Ipv4Addr)>,
     pub available_scales: HashSet<(Option<String>, Ipv4Addr)>,
+    pub remote_device_connected: bool,
+    remote_weighing_available: Option<bool>,
     remote_name_reported: bool,
     remote_scale_device_name: Option<String>,
 }
@@ -181,6 +189,9 @@ impl SpoolScale {
     // Notifications from Console to Scale  ////////////////////////
 
     pub fn calibrate(&mut self, source: ScaleSource, weight: i32) {
+        if !self.source_state(source).state.can_calibrate() {
+            return;
+        }
         self.notify_scale_reading(source, Reading::Unavailable);
         match source {
             ScaleSource::Remote => {
@@ -524,6 +535,18 @@ impl SpoolScale {
     pub fn process_message(&mut self, _frame_header: &FrameHeader, payload: &[u8]) {
         let parse_res = serde_json::from_slice::<ScaleToConsole>(payload);
         if let Ok(scale_to_console) = parse_res {
+            // Legacy firmware can establish weighing support by sending readings.
+            if matches!(
+                scale_to_console,
+                ScaleToConsole::NewLoad(_)
+                    | ScaleToConsole::LoadChangedUnstable(_)
+                    | ScaleToConsole::LoadChangedStable(_)
+                    | ScaleToConsole::LoadRemoved
+                    | ScaleToConsole::RawSamplesAvg(_)
+                    | ScaleToConsole::Uncalibrated
+            ) {
+                self.remote_weighing_available = Some(true);
+            }
             match scale_to_console {
                 ScaleToConsole::NewLoad(weight) => {
                     self.set_source_loaded(ScaleSource::Remote, weight);
@@ -575,9 +598,20 @@ impl SpoolScale {
                 // ScaleToConsole::GcodeAnalysisCompleted { job_number, printer_index } => {
                 //     self.notify_gcode_analysis_completed(job_number, printer_index);
                 // }
-                ScaleToConsole::ScaleVersion { version, device_name, reports_empty } => {
-                    if reports_empty && self.remote.state == ScaleUiState::Connected {
+                ScaleToConsole::ScaleVersion { version, device_name, reports_empty, weighing_available } => {
+                    self.remote_weighing_available = Some(weighing_available);
+                    if !weighing_available {
+                        self.remote = SourceSnapshot::new(false);
                         self.notify_scale_reading(ScaleSource::Remote, Reading::Unavailable);
+                        self.notify_scale_source_status(ScaleSource::Remote, ScaleStatus::NotAvailable);
+                        self.publish_effective_state();
+                    } else {
+                        if self.remote.state == ScaleUiState::NotAvailable {
+                            self.set_source_connected(ScaleSource::Remote);
+                        }
+                        if reports_empty && self.remote.state == ScaleUiState::Connected {
+                            self.notify_scale_reading(ScaleSource::Remote, Reading::Unavailable);
+                        }
                     }
                     if let Some(name) = device_name.filter(|name| !name.trim().is_empty()) {
                         self.remote_name_reported = true;
@@ -600,7 +634,11 @@ impl SpoolScale {
         crate::metrics::increment_scale_connect();
 
         self.remote_name_reported = false;
-        self.set_source_connected(ScaleSource::Remote);
+        self.remote_device_connected = true;
+        self.notify_scale_wifi_signal(ScaleSource::Remote, WifiSignal::ConnectedNoSignal);
+        if self.remote_weighing_available != Some(false) {
+            self.set_source_connected(ScaleSource::Remote);
+        }
     }
 
     pub fn notify_remote_connection_established(&self) {
@@ -610,7 +648,16 @@ impl SpoolScale {
         #[cfg(feature = "metrics")]
         crate::metrics::increment_scale_disconnect();
 
-        self.set_source_disconnected(ScaleSource::Remote);
+        self.remote_device_connected = false;
+        self.notify_scale_wifi_signal(ScaleSource::Remote, WifiSignal::Disconnected);
+        if self.remote_weighing_available == Some(true) {
+            self.set_source_disconnected(ScaleSource::Remote);
+        } else if self.remote.state == ScaleUiState::Connected {
+            self.remote = SourceSnapshot::new(true);
+            self.notify_scale_reading(ScaleSource::Remote, Reading::Unavailable);
+            self.notify_scale_source_status(ScaleSource::Remote, ScaleStatus::Unknown);
+            self.publish_effective_state();
+        }
         self.set_remote_scale_device_name(None);
     }
 
@@ -619,7 +666,7 @@ impl SpoolScale {
     }
 
     fn observe_scale_discovery(&mut self, name: Option<String>, ip: Ipv4Addr) {
-        let is_active_remote = !matches!(self.remote.state, ScaleUiState::Unknown | ScaleUiState::NotAvailable | ScaleUiState::Disconnected)
+        let is_active_remote = self.remote_device_connected
             && self.connected_scale.as_ref().is_some_and(|(_, connected_ip)| *connected_ip == ip);
         if is_active_remote && !self.remote_name_reported {
             // For older firmware, use a discovery announcement observed on this
@@ -875,6 +922,8 @@ pub fn init(
         console_to_scale,
         connected_scale: None,
         available_scales: HashSet::new(),
+        remote_device_connected: false,
+        remote_weighing_available: None,
         remote_name_reported: false,
         remote_scale_device_name: None,
     }));

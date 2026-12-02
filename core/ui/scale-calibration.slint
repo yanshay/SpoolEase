@@ -9,6 +9,10 @@ export component ScaleCalibration inherits VerticalLayout {
         callback cancel-clicked;
         property <SpoolScaleSource> selected-source: AppState.calibration-scale-source;
         property <length> title-height: 40px;
+        property <bool> show-source-tabs: AppState.local-scale-can-calibrate
+            && (AppState.remote-scale-can-calibrate || AppState.remote-scale-calibration-disconnected);
+        property <bool> can-calibrate: selected-source == SpoolScaleSource.Local
+            ? AppState.local-scale-can-calibrate : AppState.remote-scale-can-calibrate;
 
         changed selected-source => {
           AppBackend.select-calibration-scale-source(selected-source);
@@ -25,7 +29,7 @@ export component ScaleCalibration inherits VerticalLayout {
           return root.source-name(source) + " Calibration";
         }
 
-        if AppState.local-scale-configured && AppState.remote-scale-configured: HorizontalLayout {
+        if root.show-source-tabs: HorizontalLayout {
           vertical-stretch: 0;
           height: root.title-height;
           MultiColorTitle {
@@ -39,25 +43,35 @@ export component ScaleCalibration inherits VerticalLayout {
                   root.selected-source = SpoolScaleSource.Local;
               }
           }
-          MultiColorTitle {
-              width: FrameworkState.display-width / 2;
-              push-button: true;
-              pushed: root.selected-source == SpoolScaleSource.Remote;
+           if AppState.remote-scale-can-calibrate: MultiColorTitle {
+               width: FrameworkState.display-width / 2;
+               push-button: true;
+               pushed: root.selected-source == SpoolScaleSource.Remote;
               text: root.source-title(SpoolScaleSource.Remote);
               colors: [#87cefa];
               fallback-color: lightskyblue;
               pressed => {
-                  root.selected-source = SpoolScaleSource.Remote;
-              }
-          }
+                   root.selected-source = SpoolScaleSource.Remote;
+               }
+           }
+           if AppState.remote-scale-calibration-disconnected: MultiColorTitle {
+               width: FrameworkState.display-width / 2;
+               text: "Remote — Disconnected";
+               fallback-color: #ddd;
+           }
         }
 
-        if !(AppState.local-scale-configured && AppState.remote-scale-configured): Title {
+        if !root.show-source-tabs: Title {
           height: root.title-height;
           property <string> calibration-status: AppState.calibration-scale-state == SpoolScaleState.Uncalibrated ? "Uncalibrated (\{AppState.calibration-scale-raw-data})" : "Calibrated";
-          text: "Scale Calibration - \{calibration-status}";
+          text: root.can-calibrate ? root.source-name(root.selected-source) + " Scale Calibration - \{calibration-status}"
+                : AppState.remote-scale-calibration-disconnected ? "Remote Scale — Disconnected" : "No scale available";
         }
-        HorizontalLayout {
+        if !root.can-calibrate: MyButton {
+            text: "Close";
+            clicked => { root.cancel-clicked(); }
+        }
+        if root.can-calibrate: HorizontalLayout {
             Rectangle {
                 background: white;
                 min-width: 0px;

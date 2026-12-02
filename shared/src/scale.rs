@@ -7,6 +7,10 @@ use crate::types::WifiSignal;
 
 type Weight = i32;
 
+fn legacy_weighing_available() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct WebConfigInfo {
     pub security_key: String,
@@ -58,6 +62,9 @@ pub enum ScaleToConsole {
         device_name: Option<String>,
         #[serde(default)]
         reports_empty: bool,
+        // Separate from reports_empty, which older consoles use to avoid assuming an empty scale.
+        #[serde(default = "legacy_weighing_available")]
+        weighing_available: bool,
     },
     OtaProgressUpdate(OtaProgressUpdate),
 }
