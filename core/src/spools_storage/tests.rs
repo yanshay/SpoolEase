@@ -12,6 +12,7 @@ fn rack([num_bays, num_shelves, num_positions, num_containers]: Slot, container_
         shelf_numbering_order: ShelfNumOrder::TopDown,
         position_numbering_order: PosNumOrder::LeftToRight,
         container_numbering_order: ContainerNumOrder::Unordered,
+        overrides: Vec::new(),
     }
 }
 
@@ -47,6 +48,20 @@ fn old_rack_configs_default_to_one_spool_per_container() {
     let rack: RackConfig = serde_json::from_str(&json.replace('{', r#"{"container_capacity": 3,"#)).unwrap();
     assert_eq!(rack.container_capacity, 3);
     assert_eq!(find(&usage, &storage(rack)).as_deref(), Some("#R:1/S:1/P:1/C:1"));
+}
+
+#[test]
+fn zero_override_count_omits_a_level_without_overriding_capacity() {
+    let value = serde_json::json!({
+        "level": "Shelf",
+        "at": { "shelf": 4 },
+        "num_positions": 0,
+        "num_containers": 0
+    });
+    let rule: LayoutOverride = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(rule).unwrap(), value);
+    assert!(serde_json::from_str::<LayoutOverride>(r#"{"level":"Shelf","at":{"shelf":4},"container_capacity":0}"#).is_err());
+    assert!(serde_json::from_str::<LayoutOverride>(r#"{"level":"Shelf","at":{"shelf":4},"num_positions":-1}"#).is_err());
 }
 
 #[test]

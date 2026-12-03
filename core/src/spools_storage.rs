@@ -1,7 +1,9 @@
 use alloc::{
     format,
     string::{String, ToString},
+    vec::Vec,
 };
+use core::num::NonZeroU32;
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +40,97 @@ pub struct RackConfig {
     pub shelf_numbering_order: ShelfNumOrder,
     pub position_numbering_order: PosNumOrder,
     pub container_numbering_order: ContainerNumOrder,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<LayoutOverride>,
+}
+
+/// One explicit edit at a numbered path within the containing rack.
+/// A missing numeric field inherits; a count of zero omits the level on this branch.
+/// `unavailable` marks a local block.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "level", deny_unknown_fields)]
+pub enum LayoutOverride {
+    Bay {
+        at: BayPath,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unavailable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        num_shelves: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        num_positions: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        num_containers: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        container_capacity: Option<NonZeroU32>,
+    },
+    Shelf {
+        at: ShelfPath,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unavailable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        num_positions: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        num_containers: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        container_capacity: Option<NonZeroU32>,
+    },
+    Position {
+        at: PositionPath,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unavailable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        num_containers: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        container_capacity: Option<NonZeroU32>,
+    },
+    Container {
+        at: ContainerPath,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unavailable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        container_capacity: Option<NonZeroU32>,
+    },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+// An omitted ancestor denotes a skipped level on this path, not a wildcard.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BayPath {
+    pub bay: NonZeroU32,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShelfPath {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bay: Option<NonZeroU32>,
+    pub shelf: NonZeroU32,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionPath {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bay: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shelf: Option<NonZeroU32>,
+    pub position: NonZeroU32,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerPath {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bay: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shelf: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<NonZeroU32>,
+    pub container: NonZeroU32,
 }
 
 impl RackConfig {
