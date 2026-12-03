@@ -2889,23 +2889,8 @@ impl ViewModel {
         let colors_has_alpha = parsed_colors.iter().any(|color| color.alpha() < 255);
         let colors = slint::ModelRc::from(Rc::new(slint::VecModel::from(parsed_colors)));
 
-        let assigned_location;
-        if let Some(location_str) = spool_rec.assigned_location.strip_prefix("#R:") {
-            if let Some((rack_id_str, rest)) = location_str.split_once('/') {
-                let storage_config = self.store.storage_config.borrow();
-                if let Some(rack) = storage_config.rack_config.get(rack_id_str) {
-                    assigned_location = slint::format!("{}/{rest}", rack.name);
-                } else {
-                    assigned_location = spool_rec.assigned_location.into();
-                }
-            } else {
-                assigned_location = spool_rec.assigned_location.into();
-            }
-        } else if let Some(location_str) = spool_rec.assigned_location.strip_prefix("@") {
-            assigned_location = location_str.to_shared_string();
-        } else {
-            assigned_location = spool_rec.assigned_location.into();
-        };
+        let actual_location = self.ui_format_spool_location(&record.actual_location);
+        let assigned_location = self.ui_format_spool_location(&record.assigned_location);
 
         UiSpoolRecordDisplay {
             pa_line1: (if record.ext_has_k { "Configured" } else { "Not Configured" }).to_shared_string(),
@@ -2918,8 +2903,18 @@ impl ViewModel {
             colors,
             colors_has_alpha,
             weight_left,
+            actual_location,
             assigned_location,
         }
+    }
+
+    fn ui_format_spool_location(&self, location: &str) -> SharedString {
+        if let Some((rack_id, rest)) = location.strip_prefix("#R:").and_then(|value| value.split_once('/'))
+            && let Some(rack) = self.store.storage_config.borrow().rack_config.get(rack_id)
+        {
+            return slint::format!("{}/{rest}", rack.name);
+        }
+        location.strip_prefix('@').unwrap_or(location).to_shared_string()
     }
 
     fn tag_info_to_ui_spool_info_direct(&self, full_spool_rec: &Option<FullSpoolRecord>) -> Option<crate::app::UiSpoolRecordDisplay> {

@@ -204,6 +204,7 @@ export component LabeledText inherits Rectangle {
     in-out property <color> text-color: black;
     in-out property <length> label-width;
     in-out property <TextWrap> text-wrap;
+    in property <bool> elide-text: false;
     HorizontalLayout {
         thelabel := MyText {
             width: label-width;
@@ -215,6 +216,8 @@ export component LabeledText inherits Rectangle {
             text: text;
             color: text-color;
             wrap: text-wrap;
+            overflow: root.elide-text ? elide : clip;
+            max-lines: root.elide-text ? 1 : 0;
         }
     }
 
