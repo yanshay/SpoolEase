@@ -4975,6 +4975,7 @@ pub async fn printers_scheduled_store_state_task(framework: Rc<RefCell<Framework
             for index in 0..manager.len() {
                 manager.persistent_state_restore_finished_at(index);
             }
+            manager.skip_runtime_state_restore_all();
             return;
         }
     }
