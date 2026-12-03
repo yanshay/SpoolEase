@@ -1,6 +1,6 @@
 use core::cell::RefCell;
 use embassy_time::{Instant, Timer};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use once_cell::unsync::OnceCell;
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
@@ -886,21 +886,35 @@ impl Store {
         }
     }
 
-    pub async fn set_storage_config(&self, new_storage_config: StorageConfig) -> Result<String, String> {
+    fn referenced_rack_ids_above(&self, highest: i32) -> Result<HashSet<i32>, String> {
+        let spools = self.spools_db.get().ok_or("Cannot allocate a rack ID while the spool database is unavailable.")?;
+        let tags = self.locations_db.get().ok_or("Cannot allocate a rack ID while the location tag database is unavailable.")?;
+        let spools = spools.records.borrow();
+        let tags = tags.records.borrow();
+        Ok(spools
+            .values()
+            .flat_map(|record| [&record.data.actual_location, &record.data.assigned_location])
+            .chain(tags.values().map(|record| &record.data.location))
+            .filter_map(|address| StorageConfig::referenced_rack_id(address))
+            .filter(|&id| id > highest)
+            .collect())
+    }
+
+    pub async fn set_storage_config(&self, mut new_storage_config: StorageConfig) -> Result<String, String> {
+        new_storage_config.validate()?;
         let file_store = self.framework.borrow().file_store();
         let mut file_store = file_store.lock().await;
-        let storage_config_str = serde_json::to_string(&new_storage_config).unwrap();
-        match file_store.create_write_file_str("/store/storcfg.jsn", &storage_config_str).await {
-            Ok(_) => {
-                *self.storage_config.borrow_mut() = new_storage_config;
-                info!("Stored Spools Storage Configuration to /store/storcfg.jsn");
-                Ok(storage_config_str)
-            }
-            Err(err) => {
-                error!("Error storing Spools Storage Configuration to /store/storcfg.jsn");
-                Err(format!("Error storing Spools Storage Configuration {err}"))
-            }
-        }
+        // The file-store lock also serializes saves with inventory and location tag writes.
+        new_storage_config.assign_new_rack_ids(&self.storage_config.borrow(), |highest| self.referenced_rack_ids_above(highest))?;
+        new_storage_config.normalize_capacities();
+        let json = serde_json::to_string(&new_storage_config).unwrap();
+        file_store
+            .create_write_file_str("/store/storcfg.jsn", &json)
+            .await
+            .map_err(|err| format!("Error storing Spools Storage Configuration {err}"))?;
+        *self.storage_config.borrow_mut() = new_storage_config;
+        info!("Stored Spools Storage Configuration to /store/storcfg.jsn");
+        Ok(json)
     }
 }
 
@@ -942,7 +956,10 @@ pub async fn store_task(framework: Rc<RefCell<Framework>>, store: Rc<Store>, vie
         {
             let mut file_store = file_store.lock().await;
             if let Ok(storage_config_str) = file_store.read_file_str("/store/storcfg.jsn").await {
-                match serde_json::from_str::<StorageConfig>(&storage_config_str) {
+                match serde_json::from_str::<StorageConfig>(&storage_config_str).map_err(|err| err.to_string()).and_then(|config| {
+                    config.validate()?;
+                    Ok(config)
+                }) {
                     Ok(storage_config) => {
                         *store.storage_config.borrow_mut() = storage_config;
                         term_info!("Loaded spools storage configuration (storage racks)");

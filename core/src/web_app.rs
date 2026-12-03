@@ -1191,14 +1191,15 @@ async fn handle_storage_config_post<R: Read, W: ResponseWriter<Error = R::Error>
     };
 
     let store = state.more_state.store.clone();
-    let payload = match store.set_storage_config(storage_config).await {
-        Ok(storage_config_str) => encrypt(&key.borrow(), &storage_config_str),
+    let (status, text) = match store.set_storage_config(storage_config).await {
+        Ok(json) => (StatusCode::OK, json),
         Err(err) => {
-            error!("Failed to store Storage Configuration : {err}");
-            err.to_string()
+            error!("Failed to store Storage Configuration: {err}");
+            (StatusCode::BAD_REQUEST, err)
         }
     };
-    write_ok(request.body_connection, response_writer, payload).await
+    let payload = encrypt(&key.borrow(), &text);
+    response_writer.write_response(request.body_connection.finalize().await?, Response::new(status, payload)).await
 }
 
 async fn handle_dashboard_config_post<R: Read, W: ResponseWriter<Error = R::Error>>(

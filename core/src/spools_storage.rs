@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::csvdb::CsvDbId;
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[path = "spools_storage/layout.rs"]
+mod layout;
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct StorageConfig {
     pub rack_config: HashMap<String, RackConfig>,
 }
@@ -27,7 +30,7 @@ impl StorageConfig {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RackConfig {
     pub name: String,
     pub num_bays: i32,
@@ -47,7 +50,7 @@ pub struct RackConfig {
 /// One explicit edit at a numbered path within the containing rack.
 /// A missing numeric field inherits; a count of zero omits the level on this branch.
 /// `unavailable` marks a local block.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "level", deny_unknown_fields)]
 pub enum LayoutOverride {
     Bay {
@@ -97,13 +100,13 @@ fn is_false(value: &bool) -> bool {
 }
 
 // An omitted ancestor denotes a skipped level on this path, not a wildcard.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BayPath {
     pub bay: NonZeroU32,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShelfPath {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,7 +114,7 @@ pub struct ShelfPath {
     pub shelf: NonZeroU32,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PositionPath {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,7 +124,7 @@ pub struct PositionPath {
     pub position: NonZeroU32,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerPath {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -464,25 +467,25 @@ impl<'a> RackSearch<'a> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BayNumOrder {
     LeftToRight,
     RightToLeft,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShelfNumOrder {
     TopDown,
     BottomUp,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PosNumOrder {
     LeftToRight,
     RightToLeft,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContainerNumOrder {
     Unordered,
     TopDown,
