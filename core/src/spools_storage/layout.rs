@@ -17,16 +17,18 @@ const FIELDS: [&str; 5] = ["num_bays", "num_shelves", "num_positions", "num_cont
 #[derive(Clone, Copy, Default)]
 struct Rule {
     unavailable: bool,
+    exclude_from_find_free_spot: bool,
     values: [Option<u32>; 5],
 }
 
 impl From<&LayoutOverride> for (Path, Rule) {
     fn from(value: &LayoutOverride) -> Self {
         let id = |value: Option<NonZeroU32>| value.map_or(0, NonZeroU32::get);
-        let (path, unavailable, shelves, positions, containers, capacity) = match value {
+        let (path, unavailable, exclude_from_find_free_spot, shelves, positions, containers, capacity) = match value {
             LayoutOverride::Bay {
                 at,
                 unavailable,
+                exclude_from_find_free_spot,
                 num_shelves,
                 num_positions,
                 num_containers,
@@ -34,6 +36,7 @@ impl From<&LayoutOverride> for (Path, Rule) {
             } => (
                 [at.bay.get(), 0, 0, 0],
                 *unavailable,
+                *exclude_from_find_free_spot,
                 *num_shelves,
                 *num_positions,
                 *num_containers,
@@ -42,12 +45,14 @@ impl From<&LayoutOverride> for (Path, Rule) {
             LayoutOverride::Shelf {
                 at,
                 unavailable,
+                exclude_from_find_free_spot,
                 num_positions,
                 num_containers,
                 container_capacity,
             } => (
                 [id(at.bay), at.shelf.get(), 0, 0],
                 *unavailable,
+                *exclude_from_find_free_spot,
                 None,
                 *num_positions,
                 *num_containers,
@@ -56,11 +61,13 @@ impl From<&LayoutOverride> for (Path, Rule) {
             LayoutOverride::Position {
                 at,
                 unavailable,
+                exclude_from_find_free_spot,
                 num_containers,
                 container_capacity,
             } => (
                 [id(at.bay), id(at.shelf), at.position.get(), 0],
                 *unavailable,
+                *exclude_from_find_free_spot,
                 None,
                 None,
                 *num_containers,
@@ -69,10 +76,12 @@ impl From<&LayoutOverride> for (Path, Rule) {
             LayoutOverride::Container {
                 at,
                 unavailable,
+                exclude_from_find_free_spot,
                 container_capacity,
             } => (
                 [id(at.bay), id(at.shelf), id(at.position), at.container.get()],
                 *unavailable,
+                *exclude_from_find_free_spot,
                 None,
                 None,
                 None,
@@ -83,6 +92,7 @@ impl From<&LayoutOverride> for (Path, Rule) {
             path,
             Rule {
                 unavailable,
+                exclude_from_find_free_spot,
                 values: [None, shelves, positions, containers, capacity.map(NonZeroU32::get)],
             },
         )
@@ -169,6 +179,14 @@ impl ResolvedRack {
         ancestors(path).any(|ancestor| self.rules.get(&ancestor).is_some_and(|rule| rule.unavailable))
     }
 
+    pub(super) fn excluded_from_find_free_spot(&self, path: Path) -> bool {
+        ancestors(path).any(|ancestor| self.rules.get(&ancestor).is_some_and(|rule| rule.exclude_from_find_free_spot))
+    }
+
+    pub(super) fn suggestion_path(&self, path: Path) -> Option<Path> {
+        self.recorded_path(path).filter(|&path| !self.excluded_from_find_free_spot(path))
+    }
+
     pub(super) fn children_axis(&self, path: Path) -> Option<usize> {
         (depth(path)..4).find(|&axis| self.count_at(path, axis) > 0)
     }
@@ -219,7 +237,14 @@ impl ResolvedRack {
         Some(if path[3] > 0 { u64::from(self.setting_at(path, 4)) } else { 1 })
     }
 
-    pub(super) fn group_capacity(&self, path: Path) -> u64 {
+    pub(super) fn suggestion_group_capacity(&self, path: Path) -> u64 {
+        self.group_capacity(path, true)
+    }
+
+    fn group_capacity(&self, path: Path, suggestions_only: bool) -> u64 {
+        if suggestions_only && self.excluded_from_find_free_spot(path) {
+            return 0;
+        }
         let count = self.count_at(path, 3);
         if count == 0 {
             return u64::from(path[2] > 0);
@@ -229,7 +254,7 @@ impl ResolvedRack {
         for (child, rule) in self.rules.iter().filter(|(child, _)| child[3] > 0 && child[..3] == path[..3]) {
             if child[3] <= count {
                 capacity -= inherited;
-                if !rule.unavailable {
+                if !(rule.unavailable || suggestions_only && rule.exclude_from_find_free_spot) {
                     capacity += rule.values[4].map_or(inherited, u64::from);
                 }
             }
@@ -241,7 +266,7 @@ impl ResolvedRack {
     fn capacity_at(&self, path: Path) -> Option<u64> {
         match depth(path) {
             4 => Some(u64::from(self.setting_at(path, 4))),
-            3 => Some(self.group_capacity(path)),
+            3 => Some(self.group_capacity(path, false)),
             _ => None,
         }
     }

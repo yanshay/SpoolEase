@@ -241,3 +241,48 @@ fn placement_keeps_branch_omissions_and_partial_addresses_distinct() {
     usage.add("#R:1/B:1/C:1", "", 1);
     assert_eq!(find(&usage), None);
 }
+
+#[test]
+fn find_free_spot_skips_excluded_branches_and_leaves_them_selectable() {
+    let mut rack = rack([0, 2, 2, 1], 3);
+    rack.overrides = serde_json::from_str(
+        r#"[
+        {"level":"Shelf","at":{"shelf":2},"exclude_from_find_free_spot":true},
+        {"level":"Position","at":{"shelf":2,"position":1},"container_capacity":2},
+        {"level":"Position","at":{"shelf":1,"position":1},"exclude_from_find_free_spot":true}
+    ]"#,
+    )
+    .unwrap();
+    let config = storage(rack);
+    assert!(config.allows_assigned_destination("#R:1/S:2/P:1/C:1"));
+    let rack = config.rack(1).unwrap();
+    assert_eq!(rack.picker_range([0; 4], 1), (2, 2, 0));
+    assert!(rack.picker_destination([0, 1, 1, 1]));
+
+    let mut usage = StorageOccupancy::new(&config);
+    usage.add("#R:1/S:2/P:1/C:1", "", 1); // A partly filled excluded container must not win.
+    usage.reserve_staged_assignment("#R:1/S:1/P:1/C:1");
+    assert!(!free(&usage, "#R:1/S:2/P:1/C:1"));
+    assert!(!free(&usage, "#R:1/S:1/P:1/C:1"));
+    let suggested = usage.find(Some(1), &HashSet::new()).unwrap();
+    assert_eq!(suggested.encode(), "#R:1/S:1/P:2/C:1");
+    assert!(usage.find(Some(1), &HashSet::from([suggested])).is_none());
+}
+
+#[test]
+fn excluded_containers_do_not_add_or_consume_capacity_for_suggestions() {
+    let mut rack = rack([0, 0, 1, 2], 2);
+    rack.overrides = serde_json::from_str(
+        r#"[
+        {"level":"Container","at":{"position":1,"container":1},"exclude_from_find_free_spot":true}
+    ]"#,
+    )
+    .unwrap();
+    let config = storage(rack);
+    let mut usage = StorageOccupancy::new(&config);
+    usage.add("#R:1/P:1/C:1", "", 2);
+    usage.add("", "#R:1/P:1", 1);
+    assert_eq!(find(&usage).as_deref(), Some("#R:1/P:1/C:2"));
+    usage.add("", "#R:1/P:1", 1);
+    assert_eq!(find(&usage), None);
+}

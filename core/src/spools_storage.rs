@@ -62,7 +62,7 @@ pub struct RackConfig {
 
 /// One explicit edit at a numbered path within the containing rack.
 /// A missing numeric field inherits; a count of zero omits the level on this branch.
-/// `unavailable` marks a local block.
+/// `unavailable` blocks a branch; `exclude_from_find_free_spot` only blocks suggestions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "level", deny_unknown_fields)]
 pub enum LayoutOverride {
@@ -70,6 +70,8 @@ pub enum LayoutOverride {
         at: BayPath,
         #[serde(default, skip_serializing_if = "is_false")]
         unavailable: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        exclude_from_find_free_spot: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         num_shelves: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +85,8 @@ pub enum LayoutOverride {
         at: ShelfPath,
         #[serde(default, skip_serializing_if = "is_false")]
         unavailable: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        exclude_from_find_free_spot: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         num_positions: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,6 +98,8 @@ pub enum LayoutOverride {
         at: PositionPath,
         #[serde(default, skip_serializing_if = "is_false")]
         unavailable: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        exclude_from_find_free_spot: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         num_containers: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,6 +109,8 @@ pub enum LayoutOverride {
         at: ContainerPath,
         #[serde(default, skip_serializing_if = "is_false")]
         unavailable: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        exclude_from_find_free_spot: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         container_capacity: Option<NonZeroU32>,
     },
@@ -315,7 +323,7 @@ impl StorageOccupancy {
             .filter(|location| location.slot[2] > 0 || location.slot[3] > 0)
             .and_then(|location| {
                 let layout = self.layouts.get(&location.rack)?;
-                let slot = layout.recorded_path(location.slot)?;
+                let slot = layout.suggestion_path(location.slot)?;
                 layout.spot_capacity(slot)?;
                 Some(ManagedLocation { slot, ..location })
             });
@@ -340,7 +348,7 @@ impl StorageOccupancy {
         let mut actual_spot = None;
         if let Some(location) = actual
             && let Some(layout) = self.layouts.get(&location.rack)
-            && let Some(slot) = layout.recorded_path(location.slot)
+            && let Some(slot) = layout.suggestion_path(location.slot)
         {
             let usage = self.racks.entry(location.rack).or_default();
             if let Some(capacity) = layout.spot_capacity(slot) {
@@ -355,7 +363,7 @@ impl StorageOccupancy {
         if let Some(location) = ManagedLocation::parse(assigned)
             && (location.slot[2] > 0 || location.slot[3] > 0)
             && let Some(layout) = self.layouts.get(&location.rack)
-            && let Some(slot) = layout.recorded_path(location.slot)
+            && let Some(slot) = layout.suggestion_path(location.slot)
         {
             let usage = self.racks.entry(location.rack).or_default();
             if let Some(capacity) = layout.spot_capacity(slot) {
@@ -409,11 +417,15 @@ impl<'a> RackSearch<'a> {
             .and_then(|usage| usage.position_usage.get(&position(slot)))
             .copied()
             .unwrap_or(0);
-        used.saturating_sub(refund) < self.layout.group_capacity(position(slot))
+        used.saturating_sub(refund) < self.layout.suggestion_group_capacity(position(slot))
     }
 
     fn has_space(&self, slot: Slot) -> bool {
-        let Some(capacity) = self.layout.spot_capacity(slot) else {
+        let Some(capacity) = self
+            .layout
+            .spot_capacity(slot)
+            .filter(|_| !self.layout.excluded_from_find_free_spot(slot))
+        else {
             return false;
         };
         let used = self.usage.and_then(|usage| usage.taken.get(&slot)).copied().unwrap_or(0);
@@ -440,7 +452,7 @@ impl<'a> RackSearch<'a> {
     }
 
     fn first_on_branch(&self, path: Slot, clear_only: bool) -> Option<Slot> {
-        if self.layout.unavailable(path) || (clear_only && self.ambiguous(path)) {
+        if self.layout.unavailable(path) || self.layout.excluded_from_find_free_spot(path) || (clear_only && self.ambiguous(path)) {
             return None;
         }
         let Some(axis) = self.layout.children_axis(path) else {
