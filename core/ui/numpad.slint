@@ -52,9 +52,11 @@ export component NumPad inherits Rectangle {
     in property <int> min-value: 0;
     in property <int> max-value: 0;
     in property <bool> ok-visible: true;
+    in property <bool> restrict-numbers: false;
     width: 288px;
     callback ok-clicked;
     callback value-changed(value: int, done: bool);
+    pure callback number-allowed(value: int) -> bool;
     in property <string> title;
     background: white;
     in-out property <int> number;
@@ -71,7 +73,7 @@ export component NumPad inherits Rectangle {
             return false;
         }
         if single-digit-bound() {
-            return digit == 0 || digit > max-value || digit < min-value;
+            return digit == 0 || digit > max-value || digit < min-value || (restrict-numbers && !number-allowed(digit));
         }
         if number == 0 && digit == 0 {
             return true;
@@ -83,7 +85,8 @@ export component NumPad inherits Rectangle {
         return new-value > max-value;
     }
     pure function ok-enabled() -> bool {
-        return ok-visible && (!bounded() || (number >= min-value && number <= max-value));
+        return ok-visible && (!bounded() || (number >= min-value && number <= max-value))
+            && (!restrict-numbers || number-allowed(number));
     }
     function pressed-digit(digit: int) {
         if digit-disabled(digit) {

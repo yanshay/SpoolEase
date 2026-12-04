@@ -120,6 +120,12 @@ export struct Location {
   container: int,
   }
 
+export struct StorageRange {
+    max: int,
+    count: int,
+    only: int,
+}
+
 export struct StorageRackOption {
     id: int,
     name: string,
@@ -245,10 +251,12 @@ export global AppBackend {
     callback suggest-storage-location(spool-id: string, rack-id: int) -> StorageSuggestion;
     callback suggest-another-storage-location(spool-id: string) -> StorageSuggestion;
     callback confirm-suggested-storage-location(spool-id: string, location: string) -> bool;
-    pure callback storage-available-bays(rack-id: int) -> int;
-    pure callback storage-available-shelves(rack-id: int, bay: int) -> int;
-    pure callback storage-available-positions(rack-id: int, bay: int, shelf: int) -> int;
-    pure callback storage-available-containers(rack-id: int, bay: int, shelf: int, position: int) -> int;
+    pure callback storage-available-bays(rack-id: int) -> StorageRange;
+    pure callback storage-available-shelves(rack-id: int, bay: int) -> StorageRange;
+    pure callback storage-available-positions(rack-id: int, bay: int, shelf: int) -> StorageRange;
+    pure callback storage-available-containers(rack-id: int, bay: int, shelf: int, position: int) -> StorageRange;
+    pure callback storage-choice-allowed(rack-id: int, bay: int, shelf: int, position: int, container: int) -> bool;
+    pure callback storage-assigned-allowed(location: string) -> bool;
     pure callback storage-location-str(rack-id: int, bay: int, shelf: int, position: int, container: int) -> string;
     pure callback location-str-to-location(location-str: string) -> Location;
     callback load-staging(spool-id: string) -> string; // returns error if not found
@@ -906,9 +914,14 @@ export global AppState {
     }
 
     public function manual-storage-place-here() {
+        let destination = self.manual-storage-location-str();
+        if destination == "" {
+            self.show-message-box("Storage Notice", "This location is no longer available", "", StatusType.Error, -1);
+            return;
+        }
         AppBackend.update-actual-location(
             self.spool-staging-info.spool-record.id,
-            self.manual-storage-location-str(),
+            destination,
             "Updated Spool's Actual Location\nto " + self.manual-storage-location-display()
         );
         self.control-state = ControlState.Ready;
@@ -919,8 +932,8 @@ export global AppState {
             return;
         }
         let bays = AppBackend.storage-available-bays(self.manual-storage-rack-id);
-        if bays <= 1 {
-            self.manual-storage-bay = bays > 0 ? bays : 0;
+        if bays.max == 0 || bays.count == 1 {
+            self.manual-storage-bay = bays.only;
             self.manual-storage-after-bay();
         } else {
             self.staging-operation-page = StagingOperationsPage.ManualStorageBay;
@@ -929,8 +942,8 @@ export global AppState {
 
     public function manual-storage-after-bay() {
         let shelves = AppBackend.storage-available-shelves(self.manual-storage-rack-id, self.manual-storage-bay);
-        if shelves <= 1 {
-            self.manual-storage-shelf = shelves > 0 ? shelves : 0;
+        if shelves.max == 0 || shelves.count == 1 {
+            self.manual-storage-shelf = shelves.only;
             self.manual-storage-after-shelf();
         } else {
             self.staging-operation-page = StagingOperationsPage.ManualStorageShelf;
@@ -939,8 +952,8 @@ export global AppState {
 
     public function manual-storage-after-shelf() {
         let positions = AppBackend.storage-available-positions(self.manual-storage-rack-id, self.manual-storage-bay, self.manual-storage-shelf);
-        if positions <= 1 {
-            self.manual-storage-position = positions > 0 ? positions : 0;
+        if positions.max == 0 || positions.count == 1 {
+            self.manual-storage-position = positions.only;
             self.manual-storage-after-position();
         } else {
             self.staging-operation-page = StagingOperationsPage.ManualStoragePosition;
@@ -949,8 +962,8 @@ export global AppState {
 
     public function manual-storage-after-position() {
         let containers = AppBackend.storage-available-containers(self.manual-storage-rack-id, self.manual-storage-bay, self.manual-storage-shelf, self.manual-storage-position);
-        if containers <= 1 {
-            self.manual-storage-container = containers > 0 ? containers : 0;
+        if containers.max == 0 || containers.count == 1 {
+            self.manual-storage-container = containers.only;
             self.manual-storage-after-container();
         } else {
             self.staging-operation-page = StagingOperationsPage.ManualStorageContainer;
@@ -987,24 +1000,24 @@ export global AppState {
     }
 
     public function manual-storage-back-from-complete() {
-        if AppBackend.storage-available-containers(self.manual-storage-rack-id, self.manual-storage-bay, self.manual-storage-shelf, self.manual-storage-position) > 1 {
+        self.manual-storage-back();
+    }
+
+    public function manual-storage-back() {
+        let step = self.staging-operation-page;
+        let complete = step == StagingOperationsPage.ManualStorageComplete;
+        let container = step == StagingOperationsPage.ManualStorageContainer;
+        let position = step == StagingOperationsPage.ManualStoragePosition;
+        let shelf = step == StagingOperationsPage.ManualStorageShelf;
+        if complete && AppBackend.storage-available-containers(self.manual-storage-rack-id, self.manual-storage-bay, self.manual-storage-shelf, self.manual-storage-position).count > 1 {
             self.manual-storage-container = 0;
             self.staging-operation-page = StagingOperationsPage.ManualStorageContainer;
-        } else if AppBackend.storage-available-positions(self.manual-storage-rack-id, self.manual-storage-bay, self.manual-storage-shelf) > 1 {
-            self.manual-storage-position = 0;
-            self.manual-storage-container = 0;
-            self.staging-operation-page = StagingOperationsPage.ManualStoragePosition;
-        } else if AppBackend.storage-available-shelves(self.manual-storage-rack-id, self.manual-storage-bay) > 1 {
-            self.manual-storage-shelf = 0;
-            self.manual-storage-position = 0;
-            self.manual-storage-container = 0;
-            self.staging-operation-page = StagingOperationsPage.ManualStorageShelf;
-        } else if AppBackend.storage-available-bays(self.manual-storage-rack-id) > 1 {
-            self.manual-storage-bay = 0;
-            self.manual-storage-shelf = 0;
-            self.manual-storage-position = 0;
-            self.manual-storage-container = 0;
-            self.staging-operation-page = StagingOperationsPage.ManualStorageBay;
+        } else if (complete || container) && AppBackend.storage-available-positions(self.manual-storage-rack-id, self.manual-storage-bay, self.manual-storage-shelf).count > 1 {
+            self.manual-storage-back-to-position();
+        } else if (complete || container || position) && AppBackend.storage-available-shelves(self.manual-storage-rack-id, self.manual-storage-bay).count > 1 {
+            self.manual-storage-back-to-shelf();
+        } else if (complete || container || position || shelf) && AppBackend.storage-available-bays(self.manual-storage-rack-id).count > 1 {
+            self.manual-storage-back-to-bay();
         } else {
             self.manual-storage-back-to-rack();
         }

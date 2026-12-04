@@ -322,13 +322,6 @@ struct LocationEncodeCookie {
     location: String, // required for now just to identify the write was for a location tag
 }
 
-enum StorageRackValue {
-    Bays,
-    Shelves,
-    Positions,
-    Containers,
-}
-
 #[derive(Default)]
 struct StorageSearchSession {
     spool_id: String,
@@ -1529,28 +1522,43 @@ impl ViewModel {
         self.ui_weak
             .unwrap()
             .global::<crate::app::AppBackend>()
-            .on_storage_available_bays(move |rack_id| moved_view_model.borrow().ui_storage_rack_value(rack_id, StorageRackValue::Bays));
+            .on_storage_available_bays(move |rack_id| moved_view_model.borrow().ui_storage_range(rack_id, [0; 4], 0));
 
         let moved_view_model = self.view_model.as_ref().unwrap().clone();
         self.ui_weak
             .unwrap()
             .global::<crate::app::AppBackend>()
-            .on_storage_available_shelves(move |rack_id, _bay| moved_view_model.borrow().ui_storage_rack_value(rack_id, StorageRackValue::Shelves));
+            .on_storage_available_shelves(move |rack_id, bay| moved_view_model.borrow().ui_storage_range(rack_id, [bay, 0, 0, 0], 1));
 
         let moved_view_model = self.view_model.as_ref().unwrap().clone();
         self.ui_weak
             .unwrap()
             .global::<crate::app::AppBackend>()
-            .on_storage_available_positions(move |rack_id, _bay, _shelf| {
-                moved_view_model.borrow().ui_storage_rack_value(rack_id, StorageRackValue::Positions)
+            .on_storage_available_positions(move |rack_id, bay, shelf| moved_view_model.borrow().ui_storage_range(rack_id, [bay, shelf, 0, 0], 2));
+
+        let moved_view_model = self.view_model.as_ref().unwrap().clone();
+        self.ui_weak
+            .unwrap()
+            .global::<crate::app::AppBackend>()
+            .on_storage_available_containers(move |rack_id, bay, shelf, position| {
+                moved_view_model.borrow().ui_storage_range(rack_id, [bay, shelf, position, 0], 3)
             });
 
         let moved_view_model = self.view_model.as_ref().unwrap().clone();
         self.ui_weak
             .unwrap()
             .global::<crate::app::AppBackend>()
-            .on_storage_available_containers(move |rack_id, _bay, _shelf, _position| {
-                moved_view_model.borrow().ui_storage_rack_value(rack_id, StorageRackValue::Containers)
+            .on_storage_choice_allowed(move |rack_id, bay, shelf, position, container| {
+                moved_view_model.borrow().store.storage_config.borrow().rack(rack_id)
+                    .is_some_and(|rack| rack.picker_path_exists([bay, shelf, position, container]))
+            });
+
+        let moved_view_model = self.view_model.as_ref().unwrap().clone();
+        self.ui_weak
+            .unwrap()
+            .global::<crate::app::AppBackend>()
+            .on_storage_assigned_allowed(move |location| {
+                moved_view_model.borrow().store.storage_config.borrow().allows_assigned_destination(&location)
             });
 
         let moved_view_model = self.view_model.as_ref().unwrap().clone();
@@ -2257,7 +2265,7 @@ impl ViewModel {
         racks.sort_unstable_by_key(|(id, _)| *id);
         let occupancy = self.store.storage_occupancy(&config, spool_id);
         let excluded = HashSet::new();
-        let can_find = |scope| occupancy.as_ref().is_some_and(|occupancy| occupancy.find(&config, scope, &excluded).is_some());
+        let can_find = |scope| occupancy.as_ref().is_some_and(|occupancy| occupancy.find(scope, &excluded).is_some());
         // Keep the compact picker to six tiles; automatic placement can still use any rack.
         let visible: Vec<_> = racks
             .into_iter()
@@ -2288,32 +2296,26 @@ impl ViewModel {
         let Some(occupancy) = self.store.storage_occupancy(&config, spool_id) else {
             return crate::app::StorageSuggestion::default();
         };
-        let Some(location) = occupancy.find(&config, search.rack, &search.shown) else {
+        let Some(location) = occupancy.find(search.rack, &search.shown) else {
             return crate::app::StorageSuggestion::default();
         };
         search.shown.insert(location);
         crate::app::StorageSuggestion {
             location: location.encode().into(),
-            has_alternative: occupancy.find(&config, search.rack, &search.shown).is_some(),
+            has_alternative: occupancy.find(search.rack, &search.shown).is_some(),
         }
     }
 
-    fn ui_storage_rack_value(&self, rack_id: i32, field: StorageRackValue) -> i32 {
+    fn ui_storage_range(&self, rack_id: i32, path: [i32; 4], axis: usize) -> crate::app::StorageRange {
         let storage_config = self.store.storage_config.borrow();
-        if let Some(rack) = storage_config.rack(rack_id) {
-            match field {
-                StorageRackValue::Bays => rack.num_bays,
-                StorageRackValue::Shelves => rack.num_shelves,
-                StorageRackValue::Positions => rack.num_positions,
-                StorageRackValue::Containers => rack.num_containers,
-            }
-        } else {
-            0
-        }
+        let (max, count, only) = storage_config.rack(rack_id).map_or((0, 0, 0), |rack| rack.picker_range(path, axis));
+        crate::app::StorageRange { max, count, only }
     }
 
     fn ui_storage_location_str(&self, rack_id: i32, bay: i32, shelf: i32, position: i32, container: i32) -> SharedString {
-        if rack_id <= 0 {
+        if !self.store.storage_config.borrow().rack(rack_id)
+            .is_some_and(|rack| rack.picker_destination([bay, shelf, position, container]))
+        {
             return SharedString::new();
         }
 

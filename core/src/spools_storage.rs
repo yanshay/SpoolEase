@@ -11,6 +11,7 @@ use crate::csvdb::CsvDbId;
 
 #[path = "spools_storage/layout.rs"]
 mod layout;
+use layout::ResolvedRack;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct StorageConfig {
@@ -27,6 +28,18 @@ impl StorageConfig {
 
     pub fn rack(&self, id: i32) -> Option<&RackConfig> {
         self.rack_config.get(&id.to_string())
+    }
+
+    pub(crate) fn allows_assigned_destination(&self, address: &str) -> bool {
+        let address = address.trim();
+        if !address.starts_with("#R:") {
+            return !address.is_empty(); // Keep support for free-text locations.
+        }
+        ManagedLocation::parse(address).is_some_and(|location| {
+            self.rack(location.rack)
+                .and_then(|rack| ResolvedRack::new(rack).ok())
+                .is_some_and(|layout| layout.recorded_path(location.slot).is_some_and(|path| layout.picker_destination(path)))
+        })
     }
 }
 
@@ -141,21 +154,33 @@ impl RackConfig {
         [self.num_bays, self.num_shelves, self.num_positions, self.num_containers]
     }
 
-    fn spot_capacity(&self) -> Option<u64> {
-        if self.dimensions().iter().any(|&count| count < 0) {
-            return None;
+    pub(crate) fn picker_range(&self, path: [i32; 4], axis: usize) -> (i32, i32, i32) {
+        let Some(layout) = ResolvedRack::new(self).ok().filter(|_| path.iter().all(|&id| id >= 0) && axis < 4) else {
+            return (0, 0, 0);
+        };
+        let (max, count, only) = layout.usable_range(path.map(|id| id as u32), axis);
+        (max as i32, count as i32, only as i32)
+    }
+
+    pub(crate) fn picker_path_exists(&self, path: [i32; 4]) -> bool {
+        if path.iter().any(|&id| id < 0) {
+            return false;
         }
-        if self.num_containers > 0 {
-            (self.container_capacity >= 0).then_some(self.container_capacity.max(1) as u64)
-        } else {
-            (self.num_positions > 0).then_some(1)
+        let path = path.map(|id| id as u32);
+        ResolvedRack::new(self).is_ok_and(|layout| layout.exists(path) && !layout.unavailable(path))
+    }
+
+    pub(crate) fn picker_destination(&self, path: [i32; 4]) -> bool {
+        if path.iter().any(|&id| id < 0) {
+            return false;
         }
+        let path = path.map(|id| id as u32);
+        ResolvedRack::new(self).is_ok_and(|layout| layout.picker_destination(path))
     }
 }
 
 // Within a rack: bay, shelf, position, container. Zero means absent or unspecified.
-type Slot = [i32; 4];
-type Position = [i32; 3];
+type Slot = layout::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ManagedLocation {
@@ -176,7 +201,7 @@ impl ManagedLocation {
                 return None;
             }
             next_level = level + 1;
-            slot[level] = value.parse().ok().filter(|&value| value >= 0)?;
+            slot[level] = value.parse::<i32>().ok().filter(|&value| value >= 0)? as u32;
         }
         Some(Self { rack, slot })
     }
@@ -193,42 +218,25 @@ impl ManagedLocation {
     }
 }
 
-fn position([bay, shelf, position, _]: Slot) -> Position {
-    [bay, shelf, position]
+fn position([bay, shelf, position, _]: Slot) -> Slot {
+    [bay, shelf, position, 0]
 }
 
-// Fill in configured singleton levels. If the configuration has changed, only
-// trust the prefix ahead of an out-of-range level (and only for actual locations).
-fn normalize(slot: Slot, dimensions: Slot) -> (Slot, bool) {
-    let mut normalized = [0; 4];
-    for (level, (value, count)) in slot.into_iter().zip(dimensions).enumerate() {
-        if value > count {
-            return (normalized, false);
-        }
-        normalized[level] = if count == 1 { 1 } else { value };
-    }
-    (normalized, true)
-}
-
-fn complete(slot: &[i32], dimensions: &[i32]) -> bool {
-    slot.iter().zip(dimensions).all(|(&value, &count)| (value > 0) == (count > 0))
-}
-
-fn shelf_rank(shelf: i32, count: i32) -> u32 {
+fn shelf_rank(shelf: u32, count: u32) -> u32 {
     if count == 0 {
         return 0;
     }
     let mid = count / 2 + 1;
     if shelf < mid {
-        2 * (mid - shelf) as u32 - u32::from(count % 2 == 0)
+        2 * (mid - shelf) - u32::from(count % 2 == 0)
     } else if shelf > mid {
-        2 * (shelf - mid) as u32 - u32::from(count % 2 != 0)
+        2 * (shelf - mid) - u32::from(count % 2 != 0)
     } else {
         0
     }
 }
 
-fn shelves_center_out(count: i32) -> impl Iterator<Item = i32> {
+fn shelves_center_out(count: u32) -> impl Iterator<Item = u32> {
     let mid = count / 2 + 1;
     (0..count.max(1)).map(move |step| {
         if count == 0 {
@@ -247,7 +255,7 @@ fn shelves_center_out(count: i32) -> impl Iterator<Item = i32> {
 struct RackUsage {
     taken: HashMap<Slot, u64>,
     physically_used: HashSet<Slot>,
-    position_usage: HashMap<Position, u64>,
+    position_usage: HashMap<Slot, u64>,
     partial: HashSet<Slot>,
 }
 
@@ -283,49 +291,59 @@ impl RackUsage {
 #[derive(Default)]
 pub struct StorageOccupancy {
     racks: HashMap<i32, RackUsage>,
+    layouts: HashMap<i32, ResolvedRack>,
     staged_assignment: Option<ManagedLocation>,
 }
 
 impl StorageOccupancy {
-    pub fn reserve_staged_assignment(&mut self, config: &StorageConfig, assigned: &str) {
-        self.add(config, "", assigned, 1);
+    pub fn new(config: &StorageConfig) -> Self {
+        Self {
+            layouts: config
+                .racks()
+                .filter_map(|(id, rack)| {
+                    let layout = ResolvedRack::new(rack).ok()?;
+                    layout.has_placement_levels().then_some((id, layout))
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn reserve_staged_assignment(&mut self, assigned: &str) {
+        self.add("", assigned, 1);
         self.staged_assignment = ManagedLocation::parse(assigned)
             .filter(|location| location.slot[2] > 0 || location.slot[3] > 0)
             .and_then(|location| {
-                let rack = config.rack(location.rack)?;
-                rack.spot_capacity()?;
-                let dimensions = rack.dimensions();
-                let (slot, valid) = normalize(location.slot, dimensions);
-                (valid && complete(&slot, &dimensions)).then_some(ManagedLocation { slot, ..location })
+                let layout = self.layouts.get(&location.rack)?;
+                let slot = layout.recorded_path(location.slot)?;
+                layout.spot_capacity(slot)?;
+                Some(ManagedLocation { slot, ..location })
             });
     }
 
-    fn search<'a>(&'a self, id: i32, rack: &RackConfig, excluded: &'a HashSet<ManagedLocation>) -> Option<RackSearch<'a>> {
-        Some(RackSearch {
+    fn search<'a>(&'a self, id: i32, layout: &'a ResolvedRack, excluded: &'a HashSet<ManagedLocation>) -> RackSearch<'a> {
+        RackSearch {
             rack: id,
-            dimensions: rack.dimensions(),
-            capacity: rack.spot_capacity()?,
+            layout,
             usage: self.racks.get(&id),
             excluded,
             staged_assignment: self
                 .staged_assignment
                 .filter(|assignment| assignment.rack == id)
                 .map(|assignment| assignment.slot),
-        })
+        }
     }
 
-    pub fn add(&mut self, config: &StorageConfig, actual: &str, assigned: &str, spools_count: i32) {
+    pub fn add(&mut self, actual: &str, assigned: &str, spools_count: i32) {
         let count = spools_count.max(1) as u64;
         let actual = ManagedLocation::parse(actual);
         let mut actual_spot = None;
         if let Some(location) = actual
-            && let Some(rack) = config.rack(location.rack)
-            && let Some(capacity) = rack.spot_capacity()
+            && let Some(layout) = self.layouts.get(&location.rack)
+            && let Some(slot) = layout.recorded_path(location.slot)
         {
-            let dimensions = rack.dimensions();
-            let (slot, valid) = normalize(location.slot, dimensions);
             let usage = self.racks.entry(location.rack).or_default();
-            if valid && complete(&slot, &dimensions) {
+            if let Some(capacity) = layout.spot_capacity(slot) {
                 usage.take_spot(slot, count, capacity);
                 usage.physically_used.insert(slot);
                 actual_spot = Some(ManagedLocation { slot, ..location });
@@ -336,20 +354,15 @@ impl StorageOccupancy {
 
         if let Some(location) = ManagedLocation::parse(assigned)
             && (location.slot[2] > 0 || location.slot[3] > 0)
-            && let Some(rack) = config.rack(location.rack)
-            && let Some(capacity) = rack.spot_capacity()
+            && let Some(layout) = self.layouts.get(&location.rack)
+            && let Some(slot) = layout.recorded_path(location.slot)
         {
-            let dimensions = rack.dimensions();
-            let (slot, valid) = normalize(location.slot, dimensions);
-            if !valid {
-                return;
-            }
             let usage = self.racks.entry(location.rack).or_default();
-            if complete(&slot, &dimensions) {
+            if let Some(capacity) = layout.spot_capacity(slot) {
                 if actual_spot != Some(ManagedLocation { slot, ..location }) {
                     usage.take_spot(slot, count, capacity);
                 }
-            } else if slot[2] > 0 && complete(&slot[..3], &dimensions[..3]) {
+            } else if slot[2] > 0 && layout.children_axis(slot) == Some(3) {
                 // A reservation at Position level doesn't identify a container.
                 let total = usage.position_usage.entry(position(slot)).or_default();
                 *total = total.saturating_add(count);
@@ -357,29 +370,25 @@ impl StorageOccupancy {
         }
     }
 
-    pub fn is_free(&self, config: &StorageConfig, location: ManagedLocation) -> bool {
+    pub fn is_free(&self, location: ManagedLocation) -> bool {
         let excluded = HashSet::new();
-        let Some(search) = config.rack(location.rack).and_then(|rack| self.search(location.rack, rack, &excluded)) else {
-            return false;
-        };
-        let dimensions = search.dimensions;
-        complete(&location.slot, &dimensions)
-            && location.slot.iter().zip(dimensions).all(|(&value, count)| (0..=count).contains(&value))
-            && search.has_space(location.slot)
+        self.layouts
+            .get(&location.rack)
+            .is_some_and(|layout| self.search(location.rack, layout, &excluded).has_space(location.slot))
     }
 
-    pub fn find(&self, config: &StorageConfig, scope: Option<i32>, excluded: &HashSet<ManagedLocation>) -> Option<ManagedLocation> {
-        let best_in_rack = |id, rack: &RackConfig| {
-            let search = self.search(id, rack, excluded)?;
+    pub fn find(&self, scope: Option<i32>, excluded: &HashSet<ManagedLocation>) -> Option<ManagedLocation> {
+        let best_in_rack = |id, layout: &ResolvedRack| {
+            let search = self.search(id, layout, excluded);
             let slot = search.best()?;
             Some((search.rank(slot), ManagedLocation { rack: id, slot }))
         };
         if let Some(id) = scope {
-            return best_in_rack(id, config.rack(id)?).map(|(_, location)| location);
+            return best_in_rack(id, self.layouts.get(&id)?).map(|(_, location)| location);
         }
-        config
-            .racks()
-            .filter_map(|(id, rack)| best_in_rack(id, rack))
+        self.layouts
+            .iter()
+            .filter_map(|(&id, layout)| best_in_rack(id, layout))
             .min_by_key(|(rank, _)| *rank)
             .map(|(_, location)| location)
     }
@@ -387,8 +396,7 @@ impl StorageOccupancy {
 
 struct RackSearch<'a> {
     rack: i32,
-    dimensions: Slot,
-    capacity: u64,
+    layout: &'a ResolvedRack,
     usage: Option<&'a RackUsage>,
     excluded: &'a HashSet<ManagedLocation>,
     staged_assignment: Option<Slot>,
@@ -401,14 +409,17 @@ impl<'a> RackSearch<'a> {
             .and_then(|usage| usage.position_usage.get(&position(slot)))
             .copied()
             .unwrap_or(0);
-        used.saturating_sub(refund) < self.capacity * self.dimensions[3].max(1) as u64
+        used.saturating_sub(refund) < self.layout.group_capacity(position(slot))
     }
 
     fn has_space(&self, slot: Slot) -> bool {
+        let Some(capacity) = self.layout.spot_capacity(slot) else {
+            return false;
+        };
         let used = self.usage.and_then(|usage| usage.taken.get(&slot)).copied().unwrap_or(0);
         // Actual and assigned are one claim only when they name the same spot.
         let refund = u64::from(self.staged_assignment == Some(slot));
-        used.saturating_sub(refund) < self.capacity && self.position_has_space(slot, refund)
+        used.saturating_sub(refund) < capacity && self.position_has_space(slot, refund)
     }
 
     fn acceptable(&self, slot: Slot) -> bool {
@@ -421,49 +432,65 @@ impl<'a> RackSearch<'a> {
 
     fn rank(&self, slot: Slot) -> (bool, u32, bool, i32, Slot) {
         let is_empty = !self.usage.is_some_and(|usage| usage.physically_used.contains(&slot));
-        (self.ambiguous(slot), shelf_rank(slot[1], self.dimensions[1]), is_empty, self.rack, slot)
+        (self.ambiguous(slot), self.shelf_rank(slot), is_empty, self.rack, slot)
+    }
+
+    fn shelf_rank(&self, slot: Slot) -> u32 {
+        shelf_rank(slot[1], self.layout.count_at([slot[0], 0, 0, 0], 1))
+    }
+
+    fn first_on_branch(&self, path: Slot, clear_only: bool) -> Option<Slot> {
+        if self.layout.unavailable(path) || (clear_only && self.ambiguous(path)) {
+            return None;
+        }
+        let Some(axis) = self.layout.children_axis(path) else {
+            return self.acceptable(path).then_some(path);
+        };
+        if axis == 3 && !self.position_has_space(path, 0) && !self.staged_assignment.is_some_and(|assigned| position(assigned) == path) {
+            return None; // Fully reserved container group.
+        }
+        let count = self.layout.count_at(path, axis);
+        let mut try_value = |value| {
+            let mut child = path;
+            child[axis] = value;
+            self.first_on_branch(child, clear_only)
+        };
+        if axis == 1 {
+            shelves_center_out(count).find_map(try_value)
+        } else {
+            (1..=count).find_map(&mut try_value)
+        }
+    }
+
+    fn first_by_bay(&self, clear_only: bool) -> Option<Slot> {
+        if clear_only && self.ambiguous([0; 4]) {
+            return None;
+        }
+        let bays = self.layout.count_at([0; 4], 0);
+        let mut best = None;
+        for bay in u32::from(bays > 0)..=bays {
+            if let Some(slot) = self.first_on_branch([bay, 0, 0, 0], clear_only) {
+                let rank = self.shelf_rank(slot);
+                if rank == 0 {
+                    return Some(slot); // Later bays cannot beat the best shelf rank.
+                }
+                if best.is_none_or(|previous| rank < self.shelf_rank(previous)) {
+                    best = Some(slot);
+                }
+            }
+        }
+        best
     }
 
     fn best(&self) -> Option<Slot> {
-        // Only recorded, partly filled containers can beat an empty spot on
-        // the same shelf. Inspect those sparsely instead of materializing the rack.
-        let mut packed = None;
-        if self.capacity > 1
-            && let Some(usage) = self.usage
-        {
-            packed = usage
-                .physically_used
-                .iter()
-                .copied()
-                .filter(|&slot| self.acceptable(slot))
-                .min_by_key(|&slot| self.rank(slot));
-        }
-        let ordinary = self.first_slot([0; 4], 0, true).or_else(|| self.first_slot([0; 4], 0, false));
+        let packed = self
+            .usage
+            .into_iter()
+            .flat_map(|usage| usage.physically_used.iter().copied())
+            .filter(|&slot| self.acceptable(slot))
+            .min_by_key(|&slot| self.rank(slot));
+        let ordinary = self.first_by_bay(true).or_else(|| self.first_by_bay(false));
         packed.into_iter().chain(ordinary).min_by_key(|&slot| self.rank(slot))
-    }
-
-    fn first_slot(&self, slot: Slot, depth: usize, clear_only: bool) -> Option<Slot> {
-        if clear_only && self.ambiguous(slot) {
-            return None;
-        }
-        if depth >= 3 && !self.position_has_space(slot, 0) && !self.staged_assignment.is_some_and(|assigned| position(assigned) == position(slot)) {
-            return None;
-        }
-        const LEVELS: [usize; 4] = [1, 0, 2, 3]; // shelf reachability before bay order
-        let Some(&level) = LEVELS.get(depth) else {
-            return self.acceptable(slot).then_some(slot);
-        };
-        let count = self.dimensions[level];
-        let mut try_value = |value| {
-            let mut next = slot;
-            next[level] = value;
-            self.first_slot(next, depth + 1, clear_only)
-        };
-        if level == 1 {
-            shelves_center_out(count).find_map(try_value)
-        } else {
-            (i32::from(count > 0)..=count).find_map(&mut try_value)
-        }
     }
 }
 

@@ -3,7 +3,7 @@
 // does, inspect the generated ensure_instantiated code and stack usage.
 // See https://github.com/slint-ui/slint/issues/14817
 import { MyText, MyButton, MyMultiAreaButton, ButtonArea, ButtonType, WizardButtons, Title } from "framework/widgets.slint";
-import { AppBackend, AppState, ControlState, SpoolStagingState, StagingOperationsPage, StoragePlacementKind, UiSpoolRecordDisplay } from "app.slint";
+import { AppBackend, AppState, ControlState, SpoolStagingState, StagingOperationsPage, StoragePlacementKind, StorageRange, UiSpoolRecordDisplay } from "app.slint";
 import { MultiColorTitle, SpoolDisplay } from "spool-display.slint";
 import { Utils } from "utils.slint";
 import { ScaleWeightDisplay, LabeledText } from "app-widgets.slint";
@@ -302,9 +302,11 @@ component StorageLocationStep inherits Rectangle {
     property <bool> suggested: !pick && AppState.storage-placement-kind == StoragePlacementKind.Suggested;
     property <bool> saving: suggested && AppState.storage-saving;
     property <string> destination: pick ? AppState.spool-staging-info.spool-record.actual-location
-        : assigned ? AppState.spool-staging-info.spool-record.assigned-location
+        : assigned ? root.assigned-destination
         : suggested ? AppState.storage-suggestion.location
         : AppState.manual-storage-location-str();
+    property <string> assigned-destination: AppBackend.storage-assigned-allowed(AppState.spool-staging-info.spool-record.assigned-location)
+        ? AppState.spool-staging-info.spool-record.assigned-location : "";
     VerticalLayout {
         alignment: space-between;
 
@@ -382,7 +384,7 @@ component StorageRackStep inherits Rectangle {
         MyMultiAreaButton {
             height: root.button-height;
             areas: [
-                { label: "Use Assigned Spot", enabled: AppState.spool-staging-info.spool-record.assigned-location != "" },
+                { label: "Use Assigned Spot", enabled: AppBackend.storage-assigned-allowed(AppState.spool-staging-info.spool-record.assigned-location) },
                 { label: "Free Spot Anywhere", enabled: AppState.storage-picker.can-find-anywhere },
             ];
             area-clicked(index) => {
@@ -442,7 +444,7 @@ component ManualStorageSummary inherits Rectangle {
     in property <length> summary-width: 180px;
     width: summary-width;
     pure function show-bay() -> bool {
-        return AppBackend.storage-available-bays(AppState.manual-storage-rack-id) > 1
+        return AppBackend.storage-available-bays(AppState.manual-storage-rack-id).count > 1
             && (AppState.staging-operation-page == StagingOperationsPage.ManualStorageBay
                 || AppState.staging-operation-page == StagingOperationsPage.ManualStorageShelf
                 || AppState.staging-operation-page == StagingOperationsPage.ManualStoragePosition
@@ -451,7 +453,7 @@ component ManualStorageSummary inherits Rectangle {
     }
 
     pure function show-shelf() -> bool {
-        return AppBackend.storage-available-shelves(AppState.manual-storage-rack-id, AppState.manual-storage-bay) > 1
+        return AppBackend.storage-available-shelves(AppState.manual-storage-rack-id, AppState.manual-storage-bay).count > 1
             && (AppState.staging-operation-page == StagingOperationsPage.ManualStorageShelf
                 || AppState.staging-operation-page == StagingOperationsPage.ManualStoragePosition
                 || AppState.staging-operation-page == StagingOperationsPage.ManualStorageContainer
@@ -459,14 +461,14 @@ component ManualStorageSummary inherits Rectangle {
     }
 
     pure function show-position() -> bool {
-        return AppBackend.storage-available-positions(AppState.manual-storage-rack-id, AppState.manual-storage-bay, AppState.manual-storage-shelf) > 1
+        return AppBackend.storage-available-positions(AppState.manual-storage-rack-id, AppState.manual-storage-bay, AppState.manual-storage-shelf).count > 1
             && (AppState.staging-operation-page == StagingOperationsPage.ManualStoragePosition
                 || AppState.staging-operation-page == StagingOperationsPage.ManualStorageContainer
                 || AppState.staging-operation-page == StagingOperationsPage.ManualStorageComplete);
     }
 
     pure function show-container() -> bool {
-        return AppBackend.storage-available-containers(AppState.manual-storage-rack-id, AppState.manual-storage-bay, AppState.manual-storage-shelf, AppState.manual-storage-position) > 1
+        return AppBackend.storage-available-containers(AppState.manual-storage-rack-id, AppState.manual-storage-bay, AppState.manual-storage-shelf, AppState.manual-storage-position).count > 1
             && (AppState.staging-operation-page == StagingOperationsPage.ManualStorageContainer
                 || AppState.staging-operation-page == StagingOperationsPage.ManualStorageComplete);
     }
@@ -486,22 +488,22 @@ component ManualStorageSummary inherits Rectangle {
         }
 
         if show-bay(): ManualStorageInfo {
-            label: "Bay(1-\{AppBackend.storage-available-bays(AppState.manual-storage-rack-id)}):";
+            label: "Bay:";
             text: AppState.manual-storage-bay-display();
         }
 
         if show-shelf(): ManualStorageInfo {
-            label: "Shelf(1-\{AppBackend.storage-available-shelves(AppState.manual-storage-rack-id, AppState.manual-storage-bay)}):";
+            label: "Shelf:";
             text: AppState.manual-storage-shelf-display();
         }
 
         if show-position(): ManualStorageInfo {
-            label: "Position(1-\{AppBackend.storage-available-positions(AppState.manual-storage-rack-id, AppState.manual-storage-bay, AppState.manual-storage-shelf)}):";
+            label: "Position:";
             text: AppState.manual-storage-position-display();
         }
 
         if show-container(): ManualStorageInfo {
-            label: "Container(1-\{AppBackend.storage-available-containers(AppState.manual-storage-rack-id, AppState.manual-storage-bay, AppState.manual-storage-shelf, AppState.manual-storage-position)}):";
+            label: "Container:";
             text: AppState.manual-storage-container-display();
         }
     }
@@ -512,9 +514,11 @@ component ManualStorageNumberStep inherits Rectangle {
     in property <StagingOperationsPage> step;
     in property <string> title;
     in property <int> max-value;
+    in property <bool> has-choices;
     in property <int> number;
     callback value-changed(value: int, done: bool);
     callback back-clicked;
+    pure callback number-allowed(value: int) -> bool;
 
     changed step => {
         // The same number pad is used for each step, so load that step's value.
@@ -538,22 +542,26 @@ component ManualStorageNumberStep inherits Rectangle {
             }
 
             num-pad := NumPad {
+                visible: root.has-choices;
                 width: 288px;
                 height: parent.height;
                 number: root.number;
                 min-value: 1;
                 max-value: root.max-value;
                 ok-visible: root.max-value >= 10;
+                restrict-numbers: true;
+                number-allowed(value) => { return root.number-allowed(value); }
                 display-postfix: "";
                 value-changed(value, done) => {
                     root.value-changed(value, done);
                 }
             }
+            if !root.has-choices: MyText { text: "No available choices here"; }
         }
 
         WizardButtons {
             next-text: "Place Here";
-            next-enabled: AppState.manual-storage-rack-id != 0;
+            next-enabled: root.has-choices && AppState.manual-storage-location-str() != "";
             back-enabled: true;
             next-clicked => {
                 AppState.manual-storage-place-here();
@@ -639,40 +647,46 @@ export component StagingOperations {
             : self.step == StagingOperationsPage.ManualStorageShelf ? "Select Shelf (1-\{self.max-value})"
             : self.step == StagingOperationsPage.ManualStoragePosition ? "Select Position (1-\{self.max-value})"
             : "Select Container (1-\{self.max-value})";
-        max-value: self.step == StagingOperationsPage.ManualStorageBay ? AppBackend.storage-available-bays(AppState.manual-storage-rack-id)
+        property <StorageRange> range: self.step == StagingOperationsPage.ManualStorageBay ? AppBackend.storage-available-bays(AppState.manual-storage-rack-id)
             : self.step == StagingOperationsPage.ManualStorageShelf ? AppBackend.storage-available-shelves(AppState.manual-storage-rack-id, AppState.manual-storage-bay)
             : self.step == StagingOperationsPage.ManualStoragePosition ? AppBackend.storage-available-positions(AppState.manual-storage-rack-id, AppState.manual-storage-bay, AppState.manual-storage-shelf)
             : AppBackend.storage-available-containers(AppState.manual-storage-rack-id, AppState.manual-storage-bay, AppState.manual-storage-shelf, AppState.manual-storage-position);
+        max-value: self.range.max;
+        has-choices: self.range.count > 0;
+        number-allowed(value) => {
+            let bay = self.step == StagingOperationsPage.ManualStorageBay;
+            let shelf = self.step == StagingOperationsPage.ManualStorageShelf;
+            let position = self.step == StagingOperationsPage.ManualStoragePosition;
+            let container = self.step == StagingOperationsPage.ManualStorageContainer;
+            return value > 0 && AppBackend.storage-choice-allowed(AppState.manual-storage-rack-id,
+                bay ? value : AppState.manual-storage-bay,
+                bay ? 0 : shelf ? value : AppState.manual-storage-shelf,
+                bay || shelf ? 0 : position ? value : AppState.manual-storage-position,
+                container ? value : 0);
+        }
         number: self.step == StagingOperationsPage.ManualStorageBay ? AppState.manual-storage-bay
             : self.step == StagingOperationsPage.ManualStorageShelf ? AppState.manual-storage-shelf
             : self.step == StagingOperationsPage.ManualStoragePosition ? AppState.manual-storage-position
             : AppState.manual-storage-container;
         value-changed(value, done) => {
+            if !done || !self.number-allowed(value) {
+                return;
+            }
             if self.step == StagingOperationsPage.ManualStorageBay {
                 AppState.manual-storage-bay = value;
-                if done { AppState.manual-storage-after-bay(); }
+                AppState.manual-storage-after-bay();
             } else if self.step == StagingOperationsPage.ManualStorageShelf {
                 AppState.manual-storage-shelf = value;
-                if done { AppState.manual-storage-after-shelf(); }
+                AppState.manual-storage-after-shelf();
             } else if self.step == StagingOperationsPage.ManualStoragePosition {
                 AppState.manual-storage-position = value;
-                if done { AppState.manual-storage-after-position(); }
+                AppState.manual-storage-after-position();
             } else if self.step == StagingOperationsPage.ManualStorageContainer {
                 AppState.manual-storage-container = value;
-                if done { AppState.manual-storage-after-container(); }
+                AppState.manual-storage-after-container();
             }
         }
-        back-clicked => {
-            if self.step == StagingOperationsPage.ManualStorageBay {
-                AppState.manual-storage-back-to-rack();
-            } else if self.step == StagingOperationsPage.ManualStorageShelf {
-                AppState.manual-storage-back-to-bay();
-            } else if self.step == StagingOperationsPage.ManualStoragePosition {
-                AppState.manual-storage-back-to-shelf();
-            } else if self.step == StagingOperationsPage.ManualStorageContainer {
-                AppState.manual-storage-back-to-position();
-            }
-        }
+        back-clicked => { AppState.manual-storage-back(); }
     }
     if AppState.staging-operation-page == StagingOperationsPage.SelectSpoolToLoad: SelectSpoolToLoadStep { }
 }

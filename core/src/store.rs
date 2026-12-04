@@ -612,13 +612,13 @@ impl Store {
         if staged.spools_count > 1 {
             return None;
         }
-        let mut occupancy = StorageOccupancy::default();
+        let mut occupancy = StorageOccupancy::new(config);
         // Placement can return the staged spool to its recorded spot. Only
         // other spools count toward actual occupancy.
         for record in records.values().map(|record| &record.data).filter(|record| record.id != spool_id) {
-            occupancy.add(config, &record.actual_location, &record.assigned_location, record.spools_count);
+            occupancy.add(&record.actual_location, &record.assigned_location, record.spools_count);
         }
-        occupancy.reserve_staged_assignment(config, &staged.assigned_location);
+        occupancy.reserve_staged_assignment(&staged.assigned_location);
         Some(occupancy)
     }
 
@@ -629,7 +629,7 @@ impl Store {
             .insert_checked(|records| {
                 let config = self.storage_config.borrow();
                 let occupancy = Self::storage_occupancy_from_records(&config, records, spool_id)?;
-                if !occupancy.is_free(&config, location) {
+                if !occupancy.is_free(location) {
                     return None;
                 }
                 let mut spool = records.get(spool_id)?.data.clone();

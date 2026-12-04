@@ -1,4 +1,4 @@
-//! Sparse layout resolution for configuration validation, independent of placement.
+//! Sparse layout resolution for validation, picking, and placement.
 
 use super::{LayoutOverride, RackConfig, StorageConfig};
 use alloc::{
@@ -9,7 +9,7 @@ use alloc::{
 use core::num::NonZeroU32;
 use hashbrown::{HashMap, HashSet};
 
-type Path = [u32; 4];
+pub(super) type Path = [u32; 4];
 const ROOT: Path = [0; 4];
 const LIMIT: u32 = i32::MAX as u32;
 const FIELDS: [&str; 5] = ["num_bays", "num_shelves", "num_positions", "num_containers", "container_capacity"];
@@ -139,6 +139,10 @@ impl ResolvedRack {
         Ok(layout)
     }
 
+    pub(super) fn has_placement_levels(&self) -> bool {
+        self.dimensions[2] > 0 || self.dimensions[3] > 0
+    }
+
     fn setting_at(&self, path: Path, field: usize) -> u32 {
         ancestors(path)
             .find_map(|ancestor| self.rules.get(&ancestor)?.values[field])
@@ -161,38 +165,83 @@ impl ResolvedRack {
         true
     }
 
-    // These queries also serve the shared resolution fixtures. Placement will use them in the next step.
-    #[allow(dead_code)]
     pub(super) fn unavailable(&self, path: Path) -> bool {
         ancestors(path).any(|ancestor| self.rules.get(&ancestor).is_some_and(|rule| rule.unavailable))
     }
 
-    #[allow(dead_code)]
     pub(super) fn children_axis(&self, path: Path) -> Option<usize> {
         (depth(path)..4).find(|&axis| self.count_at(path, axis) > 0)
     }
 
-    #[allow(dead_code)]
-    pub(super) fn capacity_at(&self, path: Path) -> Option<u64> {
+    pub(super) fn picker_destination(&self, path: Path) -> bool {
+        self.exists(path) && !self.unavailable(path) && self.children_axis(path).is_none_or(|axis| self.usable_range(path, axis).1 > 0)
+    }
+
+    pub(super) fn usable_range(&self, path: Path, axis: usize) -> (u32, u32, u32) {
+        if !self.exists(path) || self.unavailable(path) || depth(path) > axis || (depth(path)..axis).any(|earlier| self.count_at(path, earlier) > 0) {
+            return (0, 0, 0);
+        }
+        let max = self.count_at(path, axis);
+        let mut count = max;
+        for (child, rule) in &self.rules {
+            if rule.unavailable && child[axis] > 0 && child[axis] <= max && child[..axis] == path[..axis] && depth(*child) == axis + 1 {
+                count -= 1;
+            }
+        }
+        let only = if count == 1 {
+            (1..=max)
+                .find(|&id| {
+                    let mut child = path;
+                    child[axis] = id;
+                    !self.unavailable(child)
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        (max, count, only)
+    }
+
+    // Older addresses may omit singleton ancestors. Never infer a trailing child.
+    pub(super) fn recorded_path(&self, path: Path) -> Option<Path> {
+        let mut resolved = ROOT;
+        for (axis, &id) in path.iter().enumerate().take(depth(path)) {
+            let count = self.count_at(resolved, axis);
+            resolved[axis] = if id == 0 && count == 1 { 1 } else { id };
+        }
+        (self.exists(resolved) && !self.unavailable(resolved)).then_some(resolved)
+    }
+
+    pub(super) fn spot_capacity(&self, path: Path) -> Option<u64> {
+        if depth(path) < 3 || !self.exists(path) || self.unavailable(path) || self.children_axis(path).is_some() {
+            return None;
+        }
+        Some(if path[3] > 0 { u64::from(self.setting_at(path, 4)) } else { 1 })
+    }
+
+    pub(super) fn group_capacity(&self, path: Path) -> u64 {
+        let count = self.count_at(path, 3);
+        if count == 0 {
+            return u64::from(path[2] > 0);
+        }
+        let inherited = u64::from(self.setting_at(path, 4));
+        let mut capacity = inherited * u64::from(count);
+        for (child, rule) in self.rules.iter().filter(|(child, _)| child[3] > 0 && child[..3] == path[..3]) {
+            if child[3] <= count {
+                capacity -= inherited;
+                if !rule.unavailable {
+                    capacity += rule.values[4].map_or(inherited, u64::from);
+                }
+            }
+        }
+        capacity
+    }
+
+    #[cfg(test)]
+    fn capacity_at(&self, path: Path) -> Option<u64> {
         match depth(path) {
             4 => Some(u64::from(self.setting_at(path, 4))),
-            3 => {
-                let count = self.count_at(path, 3);
-                if count == 0 {
-                    return Some(1);
-                }
-                let inherited = u64::from(self.setting_at(path, 4));
-                let mut capacity = inherited * u64::from(count);
-                for (child, rule) in self.rules.iter().filter(|(child, _)| child[3] > 0 && child[..3] == path[..3]) {
-                    if child[3] <= count {
-                        capacity -= inherited;
-                        if !rule.unavailable {
-                            capacity += rule.values[4].map_or(inherited, u64::from);
-                        }
-                    }
-                }
-                Some(capacity)
-            }
+            3 => Some(self.group_capacity(path)),
             _ => None,
         }
     }
@@ -219,11 +268,7 @@ impl StorageConfig {
         self.racks().map(|(id, _)| id).max().unwrap_or(0)
     }
 
-    pub(crate) fn assign_new_rack_ids(
-        &mut self,
-        current: &Self,
-        referenced: impl FnOnce(i32) -> Result<HashSet<i32>, String>,
-    ) -> Result<(), String> {
+    pub(crate) fn assign_new_rack_ids(&mut self, current: &Self, referenced: impl FnOnce(i32) -> Result<HashSet<i32>, String>) -> Result<(), String> {
         let mut added: Vec<_> = self.racks().map(|(id, _)| id).filter(|&id| current.rack(id).is_none()).collect();
         if !added.is_empty() {
             added.sort_unstable();
@@ -281,6 +326,7 @@ mod tests {
         unavailable: Option<bool>,
         children_axis: Option<usize>,
         capacity: Option<u64>,
+        choices: Option<(u32, u32, u32)>,
     }
 
     fn fixtures() -> Vec<Fixture> {
@@ -298,12 +344,16 @@ mod tests {
                     unavailable,
                     children_axis,
                     capacity,
+                    choices,
                 } = query;
                 assert_eq!(layout.exists(path), exists, "{name}, path {path:?}");
                 if exists {
                     assert_eq!(Some(layout.unavailable(path)), unavailable, "{name}, path {path:?}");
                     assert_eq!(layout.children_axis(path), children_axis, "{name}, path {path:?}");
                     assert_eq!(layout.capacity_at(path), capacity, "{name}, path {path:?}");
+                    if let Some(choices) = choices {
+                        assert_eq!(layout.usable_range(path, children_axis.unwrap()), choices, "{name}, picker path {path:?}");
+                    }
                 }
             }
         }
