@@ -41,6 +41,7 @@ impl TryFrom<SSDPInfo> for BambuSSDPInfo {
                     "O1C" | "O1C2" => PrinterModel::H2C,
                     "O1S" => PrinterModel::H2S,
                     "N10" => PrinterModel::H3C,
+                    "N11" => PrinterModel::P3C,
                     _ => PrinterModel::Unknown,
                 }),
 

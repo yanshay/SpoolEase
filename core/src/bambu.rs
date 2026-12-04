@@ -539,6 +539,7 @@ impl BambuPrinter {
             "093" => PrinterModel::H2S,
             "20P" => PrinterModel::X2D,
             "32X" => PrinterModel::H3C,
+            "331" => PrinterModel::P3C,
             _ => PrinterModel::Unknown,
         }
     }
@@ -561,6 +562,7 @@ impl BambuPrinter {
             PrinterModel::H2C => PrinterModelSeries::H2,
             PrinterModel::X2D => PrinterModelSeries::X2,
             PrinterModel::H3C => PrinterModelSeries::H3,
+            PrinterModel::P3C => PrinterModelSeries::P3,
         }
     }
 
@@ -850,7 +852,8 @@ pub enum PrinterModel {
     H2C,
     H2S,
     X2D,
-    H3C
+    H3C,
+    P3C,
 }
 
 pub enum PrinterModelSeries {
@@ -863,6 +866,7 @@ pub enum PrinterModelSeries {
     P2,
     X2,
     H3,
+    P3,
 }
 
 #[derive(Clone, Debug)]
