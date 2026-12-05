@@ -1,8 +1,12 @@
 # SpoolEase Filament Manager
 
-SpoolEase is a comprehensive filament manager solution that tracks spool inventory, remaining weight, storage locations, and printer slots in one localy hosted filament manager. SpoolEase helps manage any filament brand, monitor printers, and avoid running out of filament mid-print, powered by NFC/RFID. It also has tight integration with Bambu Lab printers and Bambu Studio.
+SpoolEase is a comprehensive filament manager solution that tracks spool inventory, remaining weight, storage locations, and printer slots in one localy hosted filament manager. SpoolEase helps manage any filament brand, monitor printers, and avoid running out of filament mid-print, powered by NFC/RFID. It also has tight integration with Bambu Lab printers, Snapmaker U1 and also Bambu Studio slicer (Orca support is on the roadmap).
 
 **For the most up to date information please check [spoolease.io](https://www.spoolease.io)**  
+
+<a href="readme/inventory-main.png">
+  <img src="readme/duo.jpg">
+</a>
 
 ## Inventory Management (Press to Enlarge)
 <a href="readme/inventory-main.png">
@@ -50,6 +54,7 @@ It features:
   </a>
 
 - Import and support for Bambu Lab Spools RFID tag
+- Import and support for Snapmaker Spools RFID tag
 - Software support for OpenPrintTag (see support scope in [Register OpenPrintTag Spools](https://www.spoolease.io/docs/quickstart/register-openprinttag-spools))
 - Compatibility with your slicer filament settings
 - Even serves as **backup for your pressure advance settings** (for when the printer loses them — and yes, it happens)
@@ -57,6 +62,7 @@ It features:
 - Supports most common NFC tags - NTAG (recommended 215 and above) and Mifare Classic (with Mifare no support yet for virtual label feature)
 - Supports data import from and use of Bambu Lab filament RFID tags
 - Supports Bambu Lab X1, P1, A1, H2, P2, X2 product lines with AMS-Lite, AMS, AMS2-Pro and AMS-HT and Filament Track Switcher
+- Supports Snapmaker U1
 - Supports multiple printers simultaneously (within resource limits)
 - More ...
 
