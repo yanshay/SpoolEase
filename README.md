@@ -29,7 +29,7 @@ It features:
 - [**Storage System Management**](https://www.spoolease.io/docs/full-guide/storage-system) - quickly find where your spools are using NFC based location tracking and seamless workflow to keep location information up to date
 - **Automatic slot configuration** for material, color, pressure advance (K)
 
-| While Printing (Weight Tracking in AMS) | Weighting Spool for Available  Filament|
+| While Printing (Weight Tracking in AMS) | Weighing Spool for Available  Filament|
 |:--------:|:---------:|
 | ![Printing](readme/printing.png) | ![Scale](readme/scale-loaded.png) |
 | Spool Operations | Spool Information |
