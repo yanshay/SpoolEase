@@ -20,10 +20,7 @@ use esp_hal::gpio::AnyPin;
 use hashbrown::{HashMap, HashSet};
 use ndef_rs::NdefMessage;
 use serde::{Deserialize, Serialize};
-use shared::settings::{
-    OTA_DOMAIN_DEBUG, OTA_DOMAIN_STABLE, OTA_DOMAIN_UNSTABLE, OTA_TLS_CERTIFICATE, SCALE_DEBUG_OTA_PATH, SCALE_ONEOFF_OTA_PATH,
-    SCALE_STABLE_OTA_PATH, SCALE_UNSTABLE_OTA_PATH,
-};
+use shared::settings::OTA_TLS_CERTIFICATE;
 use shared::types::{AppOtaTrain, WifiSignal};
 use shared::utils::channel_send;
 use slint::{ComponentHandle, Model, SharedString, ToSharedString};
@@ -37,7 +34,7 @@ use framework::{
 use crate::api_types::{ApiPrinterSlot, ApiPrinterSlotGroup, ApiPrinterSlotsPrinter, ApiPrinterSlotsResponse};
 use crate::app::{UiFilament, UiSlot, UiSlotDisplay, UiSlotGroup, UiSlotGroupKind, UiSlotState, UiSpoolRecord, UiSpoolRecordDisplay};
 use crate::app_config::{BAMBU_COLOR_NAMES, BASE_FILAMENTS, BambuPrinterConfig, FILAMENT_BRAND_NAMES, PrinterDriverConfig};
-use crate::app_ota::{AppOtaProduct, AppOtaRequest, AppOtaRequestChannel, app_ota_task};
+use crate::app_ota::{AppOtaProduct, AppOtaRequest, AppOtaRequestChannel, AppOtaSource, app_ota_task};
 use crate::bambu::bambu_api::GcodeState;
 use crate::bambu::driver_specific::{
     BambuAddPressureAdvance, BambuDriverCommand, BambuDriverQuery, BambuDriverQueryResult, BambuPressureAdvanceEntry,
@@ -51,7 +48,7 @@ use crate::printer::{
 };
 use crate::scale_reading::Reading;
 use crate::scan_auto_weigh::{Feedback, PendingScanAutoWeigh};
-use crate::settings::{DISPLAY_HEIGHT_PX, DISPLAY_WIDTH_PX, MAX_NUM_PRINTERS, OTA_TOML_FILENAME};
+use crate::settings::{DISPLAY_HEIGHT_PX, DISPLAY_WIDTH_PX, MAX_NUM_PRINTERS};
 use crate::spool_record::{FullSpoolRecord, OriginData, SpoolRecord, SpoolRecordExt};
 use crate::spool_scale::{self, ScaleSource, ScaleStatus, ScaleWeight, SpoolScaleObserver};
 use crate::spools_storage::ManagedLocation;
@@ -1471,7 +1468,7 @@ impl ViewModel {
         self.ui_weak
             .unwrap()
             .global::<crate::app::AppBackend>()
-            .on_ota_update_firmware(move |product, train| moved_view_model.borrow().ui_ota_update_firmware(&product, &train));
+            .on_ota_update_firmware(move |product, train| moved_view_model.borrow_mut().ui_ota_update_firmware(&product, &train));
 
         let moved_view_model = self.view_model.as_ref().unwrap().clone();
         self.ui_weak
@@ -2397,22 +2394,43 @@ impl ViewModel {
         spool_tag_borrow.write_tag(&descriptor, None, encode_cookie_str);
     }
 
-    pub fn prepare_oneoff_console_ota(&self) {
+    pub fn console_version(&self) -> String {
+        self.framework.borrow().settings.app_cargo_pkg_version.to_string()
+    }
+
+    pub fn remote_scale_connected(&self) -> bool {
+        self.spool_scale_model.borrow().remote_device_connected
+    }
+
+    pub fn prepare_web_console_ota(&self) {
         self.ui_weak
             .unwrap()
             .global::<crate::app::FrameworkState>()
             .set_ota_allow_close_during_update(false);
     }
 
-    pub fn request_oneoff_update(&self, product: &str, name: &str) -> Result<(), String> {
-        if name.is_empty() || name.len() > 64 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.') {
-            return Err("Update name must contain 1–64 letters, numbers, periods, hyphens or underscores".to_string());
-        }
-        let filename = format!("{name}.toml");
+    pub fn request_web_firmware_update(&self, product: &str, train: &str, name: Option<&str>) -> Result<(), String> {
+        let source = match (train, name) {
+            ("release", None) => AppOtaSource::Train(AppOtaTrain::Stable),
+            ("beta", None) => AppOtaSource::Train(AppOtaTrain::Unstable),
+            ("debug", None) => AppOtaSource::Train(AppOtaTrain::Debug),
+            ("oneoff", Some(name))
+                if !name.is_empty() && name.len() <= 64 && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')) =>
+            {
+                AppOtaSource::Oneoff(format!("{name}.toml"))
+            }
+            ("oneoff", _) => return Err("Update name must contain 1–64 letters, numbers, periods, hyphens or underscores".to_string()),
+            ("release" | "beta" | "debug", Some(_)) => return Err("Only one-off updates accept an update name".to_string()),
+            _ => return Err("Unknown update train".to_string()),
+        };
+        self.queue_firmware_update(product, source, true)
+    }
+
+    fn queue_firmware_update(&self, product: &str, source: AppOtaSource, from_web: bool) -> Result<(), String> {
         match product {
             "console" => self
                 .app_ota_request_channel
-                .try_send(AppOtaRequest::OneoffUpdate { filename })
+                .try_send(AppOtaRequest::UpdateConsole { source, from_web })
                 .map_err(|_| "Could not queue console update".to_string()),
             "scale" => {
                 let scale = self.spool_scale_model.borrow();
@@ -2422,13 +2440,14 @@ impl ViewModel {
                 if self.app_config.borrow().scale_encryption_key.borrow().is_empty() {
                     return Err("Scale security key is not configured".to_string());
                 }
-                scale.update_firmware(OTA_DOMAIN_STABLE, SCALE_ONEOFF_OTA_PATH, &filename, OTA_TLS_CERTIFICATE)
+                let (domain, path, filename) = source.manifest(AppOtaProduct::Scale);
+                scale.update_firmware(domain, path, filename, OTA_TLS_CERTIFICATE)
             }
             _ => Err("Unknown update device".to_string()),
         }
     }
 
-    fn ui_ota_update_firmware(&self, product: &str, train: &str) {
+    fn ui_ota_update_firmware(&mut self, product: &str, train: &str) {
         let train = match train {
             "stable" => AppOtaTrain::Stable,
             "unstable" => AppOtaTrain::Unstable,
@@ -2438,33 +2457,8 @@ impl ViewModel {
                 return;
             }
         };
-        match product {
-            "console" => {
-                channel_send(
-                    &self.app_ota_request_channel,
-                    AppOtaRequest::Update {
-                        product: AppOtaProduct::Console,
-                        train,
-                    },
-                );
-            }
-            "scale" => {
-                info!("Sending request to update firmware to Scale");
-
-                let (ota_domain, ota_path) = match train {
-                    AppOtaTrain::Stable => (OTA_DOMAIN_STABLE, SCALE_STABLE_OTA_PATH),
-                    AppOtaTrain::Unstable => (OTA_DOMAIN_UNSTABLE, SCALE_UNSTABLE_OTA_PATH),
-                    AppOtaTrain::Debug => (OTA_DOMAIN_DEBUG, SCALE_DEBUG_OTA_PATH),
-                };
-
-                let _ = self
-                    .spool_scale_model
-                    .borrow()
-                    .update_firmware(ota_domain, ota_path, OTA_TOML_FILENAME, OTA_TLS_CERTIFICATE);
-            }
-            _ => {
-                error!("Internal error, unsupported product to update");
-            }
+        if let Err(message) = self.queue_firmware_update(product, AppOtaSource::Train(train), false) {
+            self.on_ota_failed(&message);
         }
     }
 
@@ -4856,6 +4850,7 @@ impl SpoolScaleObserver for ViewModel {
     }
 
     fn on_remote_scale_connected(&mut self) {
+        self.scale_version = None;
         if let Ok(spool_scale_model) = self.spool_scale_model.try_borrow() {
             let _ = spool_scale_model.tags_in_store(self.store.tags_in_store());
         }

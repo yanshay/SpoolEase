@@ -12,8 +12,8 @@ use framework::ota::{
 use framework::{error, info};
 use semver::Version;
 use shared::settings::{
-    OTA_DOMAIN_DEBUG, OTA_DOMAIN_STABLE, OTA_DOMAIN_UNSTABLE, OTA_TLS_CERTIFICATE, SCALE_DEBUG_OTA_PATH, SCALE_STABLE_OTA_PATH,
-    SCALE_UNSTABLE_OTA_PATH,
+    OTA_DOMAIN_DEBUG, OTA_DOMAIN_STABLE, OTA_DOMAIN_UNSTABLE, OTA_TLS_CERTIFICATE, SCALE_DEBUG_OTA_PATH, SCALE_ONEOFF_OTA_PATH,
+    SCALE_STABLE_OTA_PATH, SCALE_UNSTABLE_OTA_PATH,
 };
 use shared::types::AppOtaTrain;
 
@@ -21,8 +21,7 @@ use alloc::rc::Rc;
 use framework::prelude::Framework;
 
 use crate::settings::{
-    CONSOLE_DEBUG_OTA_PATH, CONSOLE_ONEOFF_OTA_PATH, CONSOLE_STABLE_OTA_PATH, CONSOLE_UNSTABLE_OTA_PATH, OTA_TOML_FILENAME,
-    UPDATER_STABLE_OTA_PATH,
+    CONSOLE_DEBUG_OTA_PATH, CONSOLE_ONEOFF_OTA_PATH, CONSOLE_STABLE_OTA_PATH, CONSOLE_UNSTABLE_OTA_PATH, OTA_TOML_FILENAME, UPDATER_STABLE_OTA_PATH,
 };
 use crate::view_model::ViewModel;
 
@@ -210,18 +209,52 @@ async fn run_sd_staged_console_ota(
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum AppOtaProduct {
     #[default]
     Console,
     Scale,
 }
 
+fn train_location(product: AppOtaProduct, train: &AppOtaTrain) -> (&'static str, &'static str) {
+    match (product, train) {
+        (AppOtaProduct::Console, AppOtaTrain::Stable) => (OTA_DOMAIN_STABLE, CONSOLE_STABLE_OTA_PATH),
+        (AppOtaProduct::Console, AppOtaTrain::Unstable) => (OTA_DOMAIN_UNSTABLE, CONSOLE_UNSTABLE_OTA_PATH),
+        (AppOtaProduct::Console, AppOtaTrain::Debug) => (OTA_DOMAIN_DEBUG, CONSOLE_DEBUG_OTA_PATH),
+        (AppOtaProduct::Scale, AppOtaTrain::Stable) => (OTA_DOMAIN_STABLE, SCALE_STABLE_OTA_PATH),
+        (AppOtaProduct::Scale, AppOtaTrain::Unstable) => (OTA_DOMAIN_UNSTABLE, SCALE_UNSTABLE_OTA_PATH),
+        (AppOtaProduct::Scale, AppOtaTrain::Debug) => (OTA_DOMAIN_DEBUG, SCALE_DEBUG_OTA_PATH),
+    }
+}
+
+#[derive(Debug)]
+pub enum AppOtaSource {
+    Train(AppOtaTrain),
+    Oneoff(String),
+}
+
+impl AppOtaSource {
+    pub fn manifest(&self, product: AppOtaProduct) -> (&'static str, &'static str, &str) {
+        match self {
+            Self::Train(train) => {
+                let (domain, path) = train_location(product, train);
+                (domain, path, OTA_TOML_FILENAME)
+            }
+            Self::Oneoff(filename) => {
+                let path = match product {
+                    AppOtaProduct::Console => CONSOLE_ONEOFF_OTA_PATH,
+                    AppOtaProduct::Scale => SCALE_ONEOFF_OTA_PATH,
+                };
+                (OTA_DOMAIN_STABLE, path, filename)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AppOtaRequest {
     CheckOta,
-    Update { product: AppOtaProduct, train: AppOtaTrain },
-    OneoffUpdate { filename: String },
+    UpdateConsole { source: AppOtaSource, from_web: bool },
 }
 
 struct AppOtaObserver {
@@ -307,8 +340,6 @@ impl OtaObserver for AppOtaObserver {
 pub struct FirmwareInfo {
     pub product: AppOtaProduct,
     pub train: AppOtaTrain,
-    pub domain: &'static str,
-    pub path: &'static str,
     pub version: String,
     pub newer: bool,
 }
@@ -317,50 +348,19 @@ pub type AppOtaRequestChannel = Channel<NoopRawMutex, AppOtaRequest, 5>;
 pub async fn app_ota_task(framework: Rc<RefCell<Framework>>, view_model: Rc<RefCell<ViewModel>>) {
     let app_ota_request_channel = view_model.borrow().app_ota_request_channel.clone();
     let receiver = app_ota_request_channel.receiver();
-    let mut ota_info = alloc::vec![
-        FirmwareInfo {
-            product: AppOtaProduct::Console,
-            train: AppOtaTrain::Stable,
-            domain: OTA_DOMAIN_STABLE,
-            path: CONSOLE_STABLE_OTA_PATH,
-            ..Default::default()
-        },
-        FirmwareInfo {
-            product: AppOtaProduct::Console,
-            train: AppOtaTrain::Unstable,
-            domain: OTA_DOMAIN_UNSTABLE,
-            path: CONSOLE_UNSTABLE_OTA_PATH,
-            ..Default::default()
-        },
-        FirmwareInfo {
-            product: AppOtaProduct::Console,
-            train: AppOtaTrain::Debug,
-            domain: OTA_DOMAIN_DEBUG,
-            path: CONSOLE_DEBUG_OTA_PATH,
-            ..Default::default()
-        },
-        FirmwareInfo {
-            product: AppOtaProduct::Scale,
-            train: AppOtaTrain::Stable,
-            domain: OTA_DOMAIN_STABLE,
-            path: SCALE_STABLE_OTA_PATH,
-            ..Default::default()
-        },
-        FirmwareInfo {
-            product: AppOtaProduct::Scale,
-            train: AppOtaTrain::Unstable,
-            domain: OTA_DOMAIN_UNSTABLE,
-            path: SCALE_UNSTABLE_OTA_PATH,
-            ..Default::default()
-        },
-        FirmwareInfo {
-            product: AppOtaProduct::Scale,
-            train: AppOtaTrain::Debug,
-            domain: OTA_DOMAIN_DEBUG,
-            path: SCALE_DEBUG_OTA_PATH,
-            ..Default::default()
-        },
-    ];
+    let mut ota_info = [
+        (AppOtaProduct::Console, AppOtaTrain::Stable),
+        (AppOtaProduct::Console, AppOtaTrain::Unstable),
+        (AppOtaProduct::Console, AppOtaTrain::Debug),
+        (AppOtaProduct::Scale, AppOtaTrain::Stable),
+        (AppOtaProduct::Scale, AppOtaTrain::Unstable),
+        (AppOtaProduct::Scale, AppOtaTrain::Debug),
+    ]
+    .map(|(product, train)| FirmwareInfo {
+        product,
+        train,
+        ..Default::default()
+    });
     loop {
         let ota_request = receiver.receive().await;
         match ota_request {
@@ -385,10 +385,11 @@ pub async fn app_ota_task(framework: Rc<RefCell<Framework>>, view_model: Rc<RefC
                     app_ota_observer.notify_framework = ota_item.product == AppOtaProduct::Console && ota_item.train == AppOtaTrain::Stable;
 
                     info!("---- Checking available firmware for {:?}-{:?} ----", ota_item.product, ota_item.train);
+                    let (domain, path) = train_location(ota_item.product, &ota_item.train);
                     run_ota(
-                        ota_item.domain,
-                        ota_item.path,
-                        "ota.toml",
+                        domain,
+                        path,
+                        OTA_TOML_FILENAME,
                         &curr_ver,
                         OTA_TLS_CERTIFICATE,
                         OtaRequest::CheckVersion,
@@ -402,23 +403,8 @@ pub async fn app_ota_task(framework: Rc<RefCell<Framework>>, view_model: Rc<RefC
                 let updater_info = check_updater(framework.clone()).await;
                 view_model.borrow().update_firmware_versions(&ota_info, &updater_info);
             }
-            request @ (AppOtaRequest::Update { .. } | AppOtaRequest::OneoffUpdate { .. }) => {
-                let (domain, path, filename, oneoff) = match request {
-                    AppOtaRequest::Update { product: AppOtaProduct::Console, train } => {
-                        let index = match train {
-                            AppOtaTrain::Stable => 0,
-                            AppOtaTrain::Unstable => 1,
-                            AppOtaTrain::Debug => 2,
-                        };
-                        (ota_info[index].domain, ota_info[index].path, OTA_TOML_FILENAME.to_string(), false)
-                    }
-                    AppOtaRequest::OneoffUpdate { filename } => (OTA_DOMAIN_STABLE, CONSOLE_ONEOFF_OTA_PATH, filename, true),
-                    AppOtaRequest::Update { .. } => {
-                        error!("Internal Error: Scale firmware update should run on scale");
-                        continue;
-                    }
-                    AppOtaRequest::CheckOta => unreachable!(),
-                };
+            AppOtaRequest::UpdateConsole { source, from_web } => {
+                let (domain, path, filename) = source.manifest(AppOtaProduct::Console);
                 let mut app_ota_observer = AppOtaObserver {
                     update: true,
                     view_model: view_model.clone(),
@@ -429,8 +415,8 @@ pub async fn app_ota_task(framework: Rc<RefCell<Framework>>, view_model: Rc<RefC
                     progress_percent: 0,
                     ota_mode: None,
                 };
-                if oneoff {
-                    view_model.borrow().prepare_oneoff_console_ota();
+                if from_web {
+                    view_model.borrow().prepare_web_console_ota();
                     app_ota_observer.on_ota_start();
                 }
                 let curr_ver = framework.borrow().settings.app_cargo_pkg_version.to_string();
@@ -447,7 +433,7 @@ pub async fn app_ota_task(framework: Rc<RefCell<Framework>>, view_model: Rc<RefC
                         run_ota(
                             domain,
                             path,
-                            &filename,
+                            filename,
                             &curr_ver,
                             OTA_TLS_CERTIFICATE,
                             OtaRequest::Update,
@@ -462,16 +448,8 @@ pub async fn app_ota_task(framework: Rc<RefCell<Framework>>, view_model: Rc<RefC
                             app_ota_observer.on_ota_failed(&message);
                             continue;
                         }
-                        if let Err(message) = run_sd_staged_console_ota(
-                            domain,
-                            path,
-                            &filename,
-                            &curr_ver,
-                            framework.clone(),
-                            &mut app_ota_observer,
-                            layout,
-                        )
-                        .await
+                        if let Err(message) =
+                            run_sd_staged_console_ota(domain, path, filename, &curr_ver, framework.clone(), &mut app_ota_observer, layout).await
                         {
                             app_ota_observer.on_ota_failed(&message);
                         }

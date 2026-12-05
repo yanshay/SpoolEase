@@ -1,3 +1,4 @@
+// If the public train paths or domains change, update inventory/src/apps/inventory/utils/softwareUpdates.ts too.
 pub const SCALE_STABLE_OTA_PATH: &str = "/bins/0.8/scale/ota/";
 pub const SCALE_UNSTABLE_OTA_PATH: &str = "/bins/0.8/scale/ota-unstable/";
 pub const SCALE_DEBUG_OTA_PATH: &str = "/bins/0.8/scale/debug/";

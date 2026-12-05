@@ -31,6 +31,7 @@ pub const MAX_NUM_PRINTERS: usize = 5;
 pub const OTA_DOMAIN: &str = OTA_DOMAIN_STABLE;
 pub const OTA_PATH: &str = CONSOLE_STABLE_OTA_PATH;
 
+// If the public train paths or manifest filename change, update inventory/src/apps/inventory/utils/softwareUpdates.ts too.
 pub const OTA_TOML_FILENAME: &str = "ota.toml";
 // pub const OTA_TLS_CERTIFICATE: &str = concat!(include_str!("./certs/raw.githubusercontent.com.pem"), "\0");
 pub const CONSOLE_STABLE_OTA_PATH: &str = "/bins/0.8/console/ota/";

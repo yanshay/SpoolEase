@@ -225,8 +225,8 @@ impl NestedAppWithWebAppState<ConsoleAppState> for ConsoleWebService {
             (ApiMethod::Get, "/api/debug/topic-logs") => {
                 box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_debug_topic_logs_get).await)
             }
-            (ApiMethod::Post, "/api/debug/oneoff-update") => {
-                box_route_future!(handle_web_app_post_sync(state, request, response_writer, key, app_state, handle_oneoff_update_post).await)
+            (ApiMethod::Post, "/api/software-updates/install") => {
+                box_route_future!(handle_web_app_post_sync(state, request, response_writer, key, app_state, handle_software_update_post).await)
             }
             (ApiMethod::Get, "/api/printers-status") => {
                 box_route_future!(handle_web_app_get_sync(request, response_writer, key, app_state, handle_printers_status_get).await)
@@ -625,10 +625,15 @@ fn handle_scan_auto_weigh_settings_post(key: &'static RefCell<Vec<u8>>, state: C
 
 fn handle_console_info_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState) -> String {
     let borrowed_app_config = state.app_config.borrow();
+    let view_model = state.view_model.borrow();
+    let scale_connected = view_model.remote_scale_connected();
     ConsoleInfoResponse {
         ai_providers: borrowed_app_config.ai_provider_key_availability(),
         device_name: borrowed_app_config.device_name(),
         device_ip: borrowed_app_config.device_ip(),
+        console_version: view_model.console_version(),
+        scale_version: if scale_connected { view_model.scale_version.clone() } else { None },
+        scale_connected,
         device_certificate: borrowed_app_config.device_certificate_status(),
         backup_config: borrowed_app_config.backup_config.clone(),
         backup_status: borrowed_app_config.backup_status.clone(),
@@ -645,17 +650,22 @@ fn handle_debug_metrics_get(key: &'static RefCell<Vec<u8>>, _state: ConsoleAppSt
     .encrypt(&key.borrow())
 }
 
-fn handle_oneoff_update_post(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState, request: OneoffUpdateDTO) -> String {
-    let error_text = state.view_model.borrow().request_oneoff_update(&request.device, &request.name).err();
+fn handle_software_update_post(key: &'static RefCell<Vec<u8>>, state: ConsoleAppState, request: SoftwareUpdateDTO) -> String {
+    let error_text = state
+        .view_model
+        .borrow()
+        .request_web_firmware_update(&request.device, &request.train, request.name.as_deref())
+        .err();
     SetConfigResponseDTO { error_text }.encrypt(&key.borrow())
 }
 
 #[derive(Deserialize)]
-struct OneoffUpdateDTO {
+struct SoftwareUpdateDTO {
     device: String,
-    name: String,
+    train: String,
+    name: Option<String>,
 }
-encrypted_input!(OneoffUpdateDTO);
+encrypted_input!(SoftwareUpdateDTO);
 
 fn handle_debug_topic_logs_get(key: &'static RefCell<Vec<u8>>, _state: ConsoleAppState) -> String {
     TopicLogsResponse {
@@ -1973,6 +1983,9 @@ pub struct ConsoleInfoResponse {
     ai_providers: Vec<AiProviderAvailability>,
     device_name: Option<String>,
     device_ip: Option<String>,
+    console_version: String,
+    scale_version: Option<String>,
+    scale_connected: bool,
     device_certificate: DeviceCertificateStatus,
     backup_config: BackupConfig,
     backup_status: BackupStatus,
