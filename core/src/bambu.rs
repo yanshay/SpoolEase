@@ -187,7 +187,7 @@ pub struct BambuPrinter {
     protocol_state: ProtocolState,
     // inner_nozzle_diameter: Option<String>,
     inner_extruders: [Extruder; 2],
-    // Canonical trays: 0..15 standard AMS, 16..23 AMS-HT, 24..27 AMS Lite, 28..36 AMS 3H.
+    // Canonical trays: 0..15 standard AMS, 16..23 AMS-HT, 24..27 AMS Lite, 28..36 AMS 3H, 37..43 AMS 3P.
     inner_ams_trays: Vec<Tray>,
     inner_virt_trays: Vec<Tray>,
     h3_tool_states: Vec<H3ToolState>,
@@ -225,7 +225,7 @@ pub struct BambuPrinter {
     tray_pre: [i32; 2],
     pub locked_mode: Option<bool>, // None, unknown, treat as unlocked, false - dev mode, true - locked
     runtime_persistence_request_channel: Rc<PrinterRuntimePersistenceRequestChannel>,
-    // Groups: 0..3 standard AMS, 4..11 AMS-HT, 12 AMS Lite, 13 AMS 3H, 14/15 external 254/255.
+    // Groups: 0..3 standard AMS, 4..11 AMS-HT, 12 AMS Lite, 13 AMS 3H, 14 AMS 3P, 15/16 external 254/255.
     pub ams_info: Vec<AmsInfo>,
     pub fila_switch: BambuFilaSwitchState,
     pub gcode_state: GcodeState,
@@ -448,8 +448,8 @@ impl BambuPrinter {
             extruders_dirty: false,
             relevant_extruder_state_dirty: false,
             inner_ams_trays: {
-                let mut trays = Vec::with_capacity(tray::MAX_AMS_TRAYS); // prepare capabity including AMS3H
-                trays.resize(tray::AMS_3H_TRAY_START, Tray::default()); // but start by default without AMS3H due to O(N^2) on some opeations
+                let mut trays = Vec::with_capacity(tray::MAX_AMS_TRAYS);
+                trays.resize(tray::AMS_3H_TRAY_START, Tray::default()); // Add rack slots only when reported.
                 trays
             },
             inner_virt_trays: alloc::vec![Tray::default(); 2],
@@ -490,10 +490,11 @@ impl BambuPrinter {
             },
             runtime_persistence_request_channel,
             ams_info: {
-                let mut ams_info = alloc::vec![AmsInfo::default(); 16]; // 0..3: standard, 4..11: AMS-HT, 12: A2L (or other newere firmwares) AMS Lite, 13: AMS-3H,  14: 254, 15: 255
+                let mut ams_info = alloc::vec![AmsInfo::default(); 17];
                 ams_info[13].ams_type = BambuAmsType::Ams3h; // AMS ID 32 fallback until its type is reported
-                ams_info[14] = AmsInfo::external(1); // 254 is left, extruder 1
-                ams_info[15] = AmsInfo::external(0); // 255 is right, extruder 0
+                ams_info[14].ams_type = BambuAmsType::Ams3p; // AMS ID 33 fallback until its type is reported
+                ams_info[15] = AmsInfo::external(1); // 254 is left, extruder 1
+                ams_info[16] = AmsInfo::external(0); // 255 is right, extruder 0
                 ams_info
             },
             fila_switch: BambuFilaSwitchState::default(),

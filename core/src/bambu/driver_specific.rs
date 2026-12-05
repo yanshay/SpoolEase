@@ -17,6 +17,7 @@ pub enum BambuAmsType {
     AmsHt,
     Ams3h,
     Unknown(u8),
+    Ams3p,
 }
 
 impl BambuAmsType {
@@ -28,6 +29,7 @@ impl BambuAmsType {
             3 => Self::Ams2Pro,
             4 => Self::AmsHt,
             6 => Self::Ams3h,
+            7 => Self::Ams3p,
             _ => Self::Unknown(value),
         }
     }

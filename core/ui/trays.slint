@@ -299,7 +299,8 @@ component Spool inherits Rectangle {
         height: parent.height;
         property <length> width-limit: self.width - 2 * Helper.circle-side-margin;
         property <length> circle-diameter: Math.max(0px, root.display-mode == TrayDisplayMode.Compact
-            ? width-limit : Math.min(width-limit, self.height - Helper.details-height));
+            ? Math.min(width-limit, (FrameworkState.display-width - 4 * AppConsts.trays-spacing) / 5 - 2 * Helper.circle-side-margin)
+            : Math.min(width-limit, self.height - Helper.details-height));
         // The pill overlaps the circle, so only the part above it adds to the block height.
         property <length> pill-overhang: root.slot.tagged ? Helper.tray-top-padding - Helper.tag-pill-top : 0px;
         property <length> extra-circle-gap: root.display-mode == TrayDisplayMode.Fill ? Helper.tray-content-spacing : 0px;
@@ -625,9 +626,11 @@ component ToolchangerRow inherits Rectangle {
 }
 
 export component BambuToolchangerSlotGroups inherits VerticalLayout {
-    property <length> tray-width: (FrameworkState.display-width - 4 * AppConsts.trays-spacing) / 5;
+    property <length> tray-width: AppState.toolchanger-slot-count == 7
+        ? (FrameworkState.display-width - 3 * AppConsts.trays-spacing) / 4
+        : (FrameworkState.display-width - 4 * AppConsts.trays-spacing) / 5;
     // Match the loaded standard slot area with two compact rows.
-    property <length> compact-height: tray-width + 4px;
+    property <length> compact-height: (FrameworkState.display-width - 4 * AppConsts.trays-spacing) / 5 + 4px;
     property <int> other-index: AppState.selected-primary-slot-group >= 0 && AppState.selected-primary-slot-group < AppState.toolchanger-other-groups.length ? AppState.selected-primary-slot-group : 0;
     width: FrameworkState.display-width;
     // Keep the slot/control-panel split stable, including while printer data loads.
@@ -642,7 +645,7 @@ export component BambuToolchangerSlotGroups inherits VerticalLayout {
         }
 
         if !AppState.slot-groups-loading && (!AppState.toolchanger-main-group-available || AppState.toolchanger-main-group.slots.length != AppState.toolchanger-slot-count): MyText {
-            text: "AMS 3H unavailable";
+            text: AppState.toolchanger-slot-count == 7 ? "AMS 3P unavailable" : "AMS 3H unavailable";
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -683,7 +686,7 @@ export component BambuToolchangerSlotGroups inherits VerticalLayout {
         }
         MyButton {
             width: root.tray-width;
-            text: "AMS\n3H";
+            text: AppState.toolchanger-slot-count == 7 ? "AMS\n3P" : "AMS\n3H";
             clicked => { AppState.toolchanger-show-other = false; }
         }
     }

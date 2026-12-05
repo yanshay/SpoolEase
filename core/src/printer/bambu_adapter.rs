@@ -24,7 +24,7 @@ use crate::bambu::{
     },
     filament::Filament as BambuFilament,
     printer_state::BambuPersistentDirtyState,
-    tray::{AMS_3H_TRAY_COUNT, AMS_3H_TRAY_START, MAX_AMS_TRAYS, Tray, TrayBits, TrayState as BambuTrayState, canonical_tray_id},
+    tray::{AMS_3H_TRAY_COUNT, AMS_3H_TRAY_START, AMS_3P_TRAY_COUNT, AMS_3P_TRAY_START, MAX_AMS_TRAYS, Tray, TrayBits, TrayState as BambuTrayState, canonical_tray_id},
 };
 use crate::store::Store;
 
@@ -136,13 +136,16 @@ impl BambuPrinterDriver {
     }
 
     fn display_layout(printer: &BambuPrinter) -> super::PrinterDisplayLayout {
-        if printer.model() == crate::bambu::PrinterModel::H3C {
-            super::PrinterDisplayLayout::BambuToolchanger {
+        match printer.model() {
+            crate::bambu::PrinterModel::H3C => super::PrinterDisplayLayout::BambuToolchanger {
                 main_group_id: "bambu:group:13".into(),
                 slot_count: AMS_3H_TRAY_COUNT,
-            }
-        } else {
-            super::PrinterDisplayLayout::Standard
+            },
+            crate::bambu::PrinterModel::P3C => super::PrinterDisplayLayout::BambuToolchanger {
+                main_group_id: "bambu:group:14".into(),
+                slot_count: AMS_3P_TRAY_COUNT,
+            },
+            _ => super::PrinterDisplayLayout::Standard,
         }
     }
 
@@ -154,7 +157,7 @@ impl BambuPrinterDriver {
             snapshot.slot_groups_known = true;
             snapshot.slot_groups = state_snapshot.slot_groups.clone();
             snapshot.slot_group_display_groups = state_snapshot.slot_group_display_groups.clone();
-            if printer.model() == crate::bambu::PrinterModel::H3C {
+            if matches!(printer.model(), crate::bambu::PrinterModel::H3C | crate::bambu::PrinterModel::P3C) {
                 snapshot.slot_groups.retain(|group| group.kind != SlotGroupKind::External);
                 let slot_groups = &snapshot.slot_groups;
                 for display_group in &mut snapshot.slot_group_display_groups {
@@ -316,6 +319,8 @@ impl BambuPrinterDriver {
                         _ => AMS_ID_32_DEFAULT_TRAY_COUNT,
                     };
                     (AMS_3H_TRAY_START, count)
+                } else if ams_index == 14 {
+                    (AMS_3P_TRAY_START, AMS_3P_TRAY_COUNT)
                 } else {
                     (16 + (ams_index - 4) as usize, 1)
                 };
@@ -343,9 +348,9 @@ impl BambuPrinterDriver {
             }
         }
 
-        // H3C external slots (virt trays) ignored for now. 
+        // Per-tool external slots are ignored for now.
         // Maybe should be supported somehow through the base slots since external is considered possible for every tool, not per extruder
-        if printer.model() != crate::bambu::PrinterModel::H3C {
+        if !matches!(printer.model(), crate::bambu::PrinterModel::H3C | crate::bambu::PrinterModel::P3C) {
             groups.push(Self::external_group(printer, 255, 0));
             if printer.num_extruders() == 2 {
                 groups.push(Self::external_group(printer, 254, 1));
@@ -516,6 +521,7 @@ impl BambuPrinterDriver {
             16..=23 => format!("HT-{}", tray_id - 15),
             24..=27 => format!("Lite-{}", tray_id - 23),
             28..=36 => format!("3H-{}", tray_id - 27),
+            37..=43 => format!("3P-{}", tray_id - 36),
             _ => tray_id.to_string(),
         }
     }
@@ -565,7 +571,7 @@ impl BambuPrinterDriver {
 
     fn ams_list(mut ams_exist_bits: u32) -> Vec<i32> {
         let mut ams_ids = Vec::new();
-        for ams_id in 0..=13 {
+        for ams_id in 0..=14 {
             if ams_exist_bits & 1 != 0 {
                 ams_ids.push(ams_id);
             }
@@ -581,6 +587,8 @@ impl BambuPrinterDriver {
             "16".to_string()
         } else if ams_index == 13 {
             "32".to_string()
+        } else if ams_index == 14 {
+            "33".to_string()
         } else {
             (128 + (ams_index - 4)).to_string()
         }
@@ -592,6 +600,7 @@ impl BambuPrinterDriver {
             16..=23 | 254 | 255 => "0".to_string(),
             24..=27 => (tray_id - 24).to_string(),
             28..=36 => (tray_id - 28).to_string(),
+            37..=43 => (tray_id - 37).to_string(),
             _ => tray_id.to_string(),
         }
     }

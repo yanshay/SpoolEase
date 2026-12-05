@@ -20,7 +20,7 @@ use crate::{
         driver_specific::BambuAmsType,
         fetch_initial_info,
         protocol::clean_message_bytes_to_log,
-        tray::{AMS_3H_TRAY_START, MAX_AMS_TRAYS, Tray, TrayBits, TrayMetaInfo, TrayState, ams_info_index_from_id, canonical_tray_id, canonical_tray_id_from_ams_slot},
+        tray::{AMS_3H_TRAY_START, AMS_3P_TRAY_START, MAX_AMS_TRAYS, Tray, TrayBits, TrayMetaInfo, TrayState, ams_info_index_from_id, canonical_tray_id, canonical_tray_id_from_ams_slot},
     },
     printer::PrinterRuntimePersistenceRequestKind,
     settings::MAX_NUM_PRINTERS,
@@ -121,7 +121,7 @@ impl BambuPrinter {
     /// Converts AMS existence bits to the tray-bit mask covered by those AMS units.
     fn tray_mask_for_ams_exist_bits(ams_bits: u32) -> u64 {
         let mut tray_mask = 0u64;
-        for ams_index in 0..=13 {
+        for ams_index in 0..=14 {
             if ((ams_bits >> ams_index) & 0x01) == 0 {
                 continue;
             }
@@ -132,6 +132,8 @@ impl BambuPrinter {
                 tray_mask |= 0x0f << 24;
             } else if ams_index == 13 {
                 tray_mask |= 0x1ffu64 << AMS_3H_TRAY_START;
+            } else if ams_index == 14 {
+                tray_mask |= 0x7fu64 << AMS_3P_TRAY_START;
             } else {
                 tray_mask |= 1 << (16 + (ams_index - 4));
             }
@@ -190,7 +192,7 @@ impl BambuPrinter {
 
     #[allow(non_snake_case)]
     pub fn process_print_message__vir_slots(&mut self, vir_slot: &[PrintTray]) -> (bool, HashMap<usize, SpoolId>) {
-        if self.model() == super::PrinterModel::H3C {
+        if matches!(self.model(), super::PrinterModel::H3C | super::PrinterModel::P3C) {
             return (self.process_h3_virtual_trays(vir_slot), HashMap::new());
         }
         let mut changed_res = false;
@@ -518,10 +520,10 @@ impl BambuPrinter {
 
         // Deal with nozzle diameter
         let mut extruders_change_made = false;
-        let is_h3c = self.model() == super::PrinterModel::H3C;
+        let is_rack_printer = matches!(self.model(), super::PrinterModel::H3C | super::PrinterModel::P3C);
         let mut h3_tool_states_changed = false;
         if let Some(nozzles) = print.device.as_ref().and_then(|d| d.nozzle.as_ref()) {
-            if is_h3c {
+            if is_rack_printer {
                 h3_tool_states_changed = self.process_h3_tool_states(nozzles);
             }
             for nozzle in &nozzles.info {
@@ -555,7 +557,7 @@ impl BambuPrinter {
         let mut ams_change_made = false;
         if let Some(ams) = &print.ams {
             (ams_change_made, removed_tags) = self.process_print_message__ams(ams);
-        } else if tray_xxx_change_made && !is_h3c {
+        } else if tray_xxx_change_made && !is_rack_printer {
             // Extruder-only updates can change which ready AMS tray is loaded.
             for tray_id in 0..self.ams_trays().len() {
                 let mut tray = self.ams_trays()[tray_id].clone();
@@ -584,7 +586,7 @@ impl BambuPrinter {
             if let Some(removed_tag) = removed_tag {
                 removed_tags.insert(255, removed_tag);
             }
-        } else if tray_xxx_change_made && !is_h3c {
+        } else if tray_xxx_change_made && !is_rack_printer {
             // I believe this situation can happen only in pre H2D printers ( in H2D always seen vir_slot)
             // Still, let's handle it just in case
             // documenting retroactively: seems like external tray state can change w/o vt_tray in message
@@ -607,7 +609,7 @@ impl BambuPrinter {
                 }
             }
         }
-        if is_h3c && (h3_tool_states_changed || tray_xxx_change_made) {
+        if is_rack_printer && (h3_tool_states_changed || tray_xxx_change_made) {
             for tray_id in 0..self.ams_trays().len() {
                 if matches!(self.ams_trays()[tray_id].state, TrayState::Ready | TrayState::InTool | TrayState::Loaded) {
                     let state = self.get_tray_detailed_ready_state(tray_id as i32);
@@ -687,10 +689,10 @@ impl BambuPrinter {
             }
         } else if let Some(ams) = &print.ams {
             // old version tray_xxx data
-            let has_ams_3h = self.has_ams_3h_for_print(print);
-            let tray_tar = ams.tray_tar.map(|value| Self::normalize_ams_tray_xxx(value, has_ams_3h));
-            let tray_now = ams.tray_now.map(|value| Self::normalize_ams_tray_xxx(value, has_ams_3h));
-            let tray_pre = ams.tray_pre.map(|value| Self::normalize_ams_tray_xxx(value, has_ams_3h));
+            let rack_ams_id = self.rack_ams_id_for_print(print);
+            let tray_tar = ams.tray_tar.map(|value| Self::normalize_ams_tray_xxx(value, rack_ams_id));
+            let tray_now = ams.tray_now.map(|value| Self::normalize_ams_tray_xxx(value, rack_ams_id));
+            let tray_pre = ams.tray_pre.map(|value| Self::normalize_ams_tray_xxx(value, rack_ams_id));
             Self::update_std_tray_xxx(&mut self.tray_tar[0], &tray_tar, &mut tray_xxx_change_made);
             Self::update_std_tray_xxx(&mut self.tray_now[0], &tray_now, &mut tray_xxx_change_made);
             Self::update_std_tray_xxx(&mut self.tray_pre[0], &tray_pre, &mut tray_xxx_change_made);
@@ -764,10 +766,16 @@ impl BambuPrinter {
         }
 
         if self.inner_ams_trays.len() < MAX_AMS_TRAYS
+            && (self.ams_exist_bits().is_some_and(|bits| bits & (1 << 14) != 0)
+                || ams.ams.as_ref().is_some_and(|units| units.iter().any(|unit| unit.id == 33)))
+        {
+            self.inner_ams_trays.resize(MAX_AMS_TRAYS, Tray::default());
+            change_made = true;
+        } else if self.inner_ams_trays.len() < AMS_3P_TRAY_START
             && (self.ams_exist_bits().is_some_and(|bits| bits & (1 << 13) != 0)
                 || ams.ams.as_ref().is_some_and(|units| units.iter().any(|unit| unit.id == 32)))
         {
-            self.inner_ams_trays.resize(MAX_AMS_TRAYS, Tray::default());
+            self.inner_ams_trays.resize(AMS_3P_TRAY_START, Tray::default());
             change_made = true;
         }
 
@@ -820,7 +828,7 @@ impl BambuPrinter {
                 }
             }
             // The two external trays are fixed by Bambu extruder side, not by FTS inlet.
-            for (index, extruder_id) in [(14, 1), (15, 0)] {
+            for (index, extruder_id) in [(15, 1), (16, 0)] {
                 let new_info = crate::bambu::AmsInfo::external(extruder_id);
                 if self.ams_info[index] != new_info {
                     self.ams_info[index] = new_info;
@@ -847,7 +855,7 @@ impl BambuPrinter {
                     let Some(ams_bit_index) = ams_info_index_from_id(ams_id as u32) else {
                         continue;
                     };
-                    if ams_bit_index >= 14 {
+                    if ams_bit_index >= 15 {
                         continue;
                     }
                     _derived_ams_exist_bits |= 1u32 << ams_bit_index;
@@ -1250,9 +1258,24 @@ impl BambuPrinter {
 
     // Done: TODO: External (2)
     #[allow(clippy::manual_map)]
-    pub fn get_tray_index_from_print_msg(ams_id: Option<i32>, tray_id: Option<i32>, _slot_id: Option<i32>) -> Option<usize> {
+    pub fn get_tray_index_from_print_msg(ams_id: Option<i32>, tray_id: Option<i32>, slot_id: Option<i32>) -> Option<usize> {
         // returns either index into the ams_trays or 254/255 for external trays (other functions may depend on this)
-        if let (Some(ams_id), Some(tray_id)) = (ams_id, tray_id) {
+        if let Some(ams_id @ (32 | 33)) = ams_id {
+            if let Some(tray_id) = slot_id.and_then(|slot_id| canonical_tray_id_from_ams_slot(ams_id, slot_id)) {
+                return Some(tray_id as usize);
+            }
+            let tray_id = tray_id?;
+            let global_tray_ids = if ams_id == 32 {
+                AMS_3H_TRAY_START as i32..AMS_3P_TRAY_START as i32
+            } else {
+                AMS_3P_TRAY_START as i32..MAX_AMS_TRAYS as i32
+            };
+            if global_tray_ids.contains(&tray_id) {
+                Some(tray_id as usize)
+            } else {
+                canonical_tray_id_from_ams_slot(ams_id, tray_id).map(|tray_id| tray_id as usize)
+            }
+        } else if let (Some(ams_id), Some(tray_id)) = (ams_id, tray_id) {
             canonical_tray_id_from_ams_slot(ams_id, tray_id).map(|tray_id| tray_id as usize)
         } else if let Some(tray_id) = tray_id {
             if tray_id == 254 {

@@ -321,10 +321,11 @@ impl BambuPrinter {
             // AMS Lite
             slot_id = ams_tray_id_for_set_filament as i32;
             original_tray_id = tray_id;
-        } else if ams_id == 32 {
-            // AMS 3H commands use the slot number for both tray_id and slot_id.
+        } else if matches!(ams_id, 32 | 33) {
+            // For AMS 3H and AMS 3P, Studio sends the local slot number in tray_id for
+            // ams_filament_setting and the global tray ID in tray_id for extrusion_cali_sel.
             slot_id = ams_tray_id_for_set_filament as i32;
-            original_tray_id = slot_id;
+            original_tray_id = tray_id;
         } else {
             // external
             ams_tray_id_for_set_filament = 254;
