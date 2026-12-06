@@ -166,6 +166,24 @@ impl BambuPrinterDriver {
             }
         } else {
             Self::overlay_generic_fields_from_state(&mut snapshot, &state_snapshot);
+            if printer.model() == crate::bambu::PrinterModel::P3C
+                && let Some(group) = snapshot.slot_groups.iter_mut().find(|group| group.native_id.as_deref() == Some("33"))
+            {
+                // Use the same InTool/Loaded rule as H3C, but don't wait for tray_read_done_bits.
+                // With no filament in a PrintTool, use the local spool assignment because
+                // AMS 3P's tray_exist_bits don't reliably report spool presence.
+                for slot in &mut group.slots {
+                    let Ok(tray_id) = Self::tray_id_from_slot_id(&slot.id) else {
+                        continue;
+                    };
+                    slot.state = match printer.get_tray_detailed_ready_state(tray_id) {
+                        BambuTrayState::Loaded => SlotState::Loaded,
+                        BambuTrayState::InTool => SlotState::InTool,
+                        _ if slot.spool_id.is_some() => SlotState::Ready,
+                        _ => SlotState::Empty,
+                    };
+                }
+            }
         }
         snapshot_state.replace(snapshot.clone(), false);
         snapshot

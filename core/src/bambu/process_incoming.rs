@@ -653,7 +653,12 @@ impl BambuPrinter {
         }
 
         // Report back to caller
-        let change_made = extruders_change_made || ams_change_made || vt_tray_change_made || print_project_caused_change || tray_xxx_change_made;
+        let change_made = extruders_change_made
+            || ams_change_made
+            || vt_tray_change_made
+            || print_project_caused_change
+            || tray_xxx_change_made
+            || (h3_tool_states_changed && self.model() == super::PrinterModel::P3C);
         (change_made, removed_tags)
     }
 
