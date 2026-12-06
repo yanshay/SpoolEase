@@ -14,7 +14,10 @@ use alloc::{
 };
 use edge_http::io::client::Connection;
 use edge_nal_embassy::{Tcp, TcpBuffers};
-use embassy_net::{IpAddress, Ipv4Address, tcp::TcpSocket};
+use embassy_net::{
+    IpAddress, Ipv4Address,
+    tcp::{ConnectError, TcpSocket},
+};
 use embassy_sync::{
     blocking_mutex::raw::NoopRawMutex,
     channel::Channel,
@@ -22,7 +25,7 @@ use embassy_sync::{
 };
 use embassy_time::{Duration, Instant, with_deadline};
 use embedded_io_async::Read;
-use esp_mbedtls::{Certificate, ClientSessionConfig, X509};
+use esp_mbedtls::{Certificate, ClientSessionConfig, SessionError, X509};
 use framework::{debug, error, info, prelude::Framework, utils::SpawnerHeapExt};
 use serde::{Deserialize, Serialize};
 use url::{Position, Url};
@@ -38,6 +41,8 @@ use crate::{
 };
 
 const EXTRA_DEBUG: bool = false;
+const FTP_CONNECT_MAX_TRIES: u8 = 3;
+const FTP_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 macro_rules! debugex {
     ($($t:tt)*) => {
@@ -310,6 +315,7 @@ enum FetchSubtaskResult {
 
 enum PrinterFtpAttemptResult {
     Failed,
+    RetryableConnectFailure(MyFtpError),
     FileUnavailable,
     Canceled,
     Ok,
@@ -417,6 +423,18 @@ fn is_ftp_file_unavailable(err: &MyFtpError) -> bool {
     matches!(err, MyFtpError::Ftp { response } if matches!(response.code, 450 | 550))
 }
 
+fn is_retryable_ftp_connect_error(err: &MyFtpError) -> bool {
+    match err {
+        MyFtpError::Connect { source } => matches!(
+            source.0,
+            ConnectError::ConnectionReset | ConnectError::TimedOut | ConnectError::NoRoute
+        ),
+        MyFtpError::Tls { source } => matches!(source.0, SessionError::Io(_)),
+        MyFtpError::UnexpectedEof => true,
+        _ => false,
+    }
+}
+
 async fn fetch_gcode_analysis_task_printer_ftp(
     framework: Rc<RefCell<Framework>>,
     gcode_analysis_request: GcodeAnalysisRequest,
@@ -443,6 +461,7 @@ async fn fetch_gcode_analysis_task_printer_ftp(
     };
     let retry_timeout_at = retry_timeout.map(|timeout| retry_started_at + timeout);
     let mut attempt = 1_u64;
+    let mut connect_try = 1;
 
     loop {
         match fetch_gcode_analysis_task_printer_ftp_attempt(
@@ -451,12 +470,45 @@ async fn fetch_gcode_analysis_task_printer_ftp(
             observer.clone(),
             &mut notifications,
             attempt,
+            connect_try,
         )
         .await
         {
             PrinterFtpAttemptResult::Ok => return FetchSubtaskResult::Ok,
             PrinterFtpAttemptResult::Canceled => return FetchSubtaskResult::Canceled,
             PrinterFtpAttemptResult::Failed => return FetchSubtaskResult::Failed,
+            PrinterFtpAttemptResult::RetryableConnectFailure(err) => {
+                if connect_try >= FTP_CONNECT_MAX_TRIES {
+                    crate::last_print_topic_error!(
+                        "[{printer_log_id}] FTP connection failed after {connect_try} tries on 3mf fetch attempt {attempt}: {err:?}"
+                    );
+                    return FetchSubtaskResult::Failed;
+                }
+                let retry_at = Instant::now() + FTP_CONNECT_RETRY_DELAY;
+                if retry_timeout_at.is_some_and(|deadline| retry_at >= deadline) {
+                    crate::last_print_topic_error!(
+                        "[{printer_log_id}] FTP connection failed on 3mf fetch attempt {attempt}; next connection try would exceed the retry deadline: {err:?}"
+                    );
+                    return FetchSubtaskResult::Failed;
+                }
+                crate::last_print_topic_info!(
+                    "[{printer_log_id}] FTP connection try {connect_try}/{FTP_CONNECT_MAX_TRIES} failed on 3mf fetch attempt {attempt}: {err:?}; retrying in {} seconds",
+                    FTP_CONNECT_RETRY_DELAY.as_secs()
+                );
+                if wait_for_retry_or_cancel(&mut notifications, job_number, retry_at).await {
+                    crate::last_print_topic_info!(
+                        "[{printer_log_id}] Gcode analysis job {job_number} canceled while waiting to reconnect to FTP"
+                    );
+                    return FetchSubtaskResult::Canceled;
+                }
+                if retry_timeout_at.is_some_and(|deadline| Instant::now() >= deadline) {
+                    crate::last_print_topic_error!(
+                        "[{printer_log_id}] FTP retry deadline reached before reconnecting on 3mf fetch attempt {attempt}: {err:?}"
+                    );
+                    return FetchSubtaskResult::Failed;
+                }
+                connect_try += 1;
+            }
             PrinterFtpAttemptResult::FileUnavailable => {
                 if retry_interval_secs == 0 {
                     crate::last_print_topic_error!(
@@ -498,6 +550,7 @@ async fn fetch_gcode_analysis_task_printer_ftp(
                     return FetchSubtaskResult::Canceled;
                 }
                 attempt = attempt.saturating_add(1);
+                connect_try = 1;
             }
         }
     }
@@ -509,6 +562,7 @@ async fn fetch_gcode_analysis_task_printer_ftp_attempt(
     observer: alloc::rc::Weak<RefCell<dyn GcodeAnalyzerObserver>>,
     notifications: &mut GcodeAnalysisNotificationSubscriber<'_>,
     attempt: u64,
+    connect_try: u8,
 ) -> PrinterFtpAttemptResult {
     let job_number = gcode_analysis_request.job_number;
     let printer_index = gcode_analysis_request.printer_index;
@@ -588,10 +642,15 @@ async fn fetch_gcode_analysis_task_printer_ftp_attempt(
         return PrinterFtpAttemptResult::Canceled;
     }
 
-    crate::last_print_topic_info!("[{printer_log_id}] Connecting to printer ftp for 3mf fetch attempt {attempt}");
+    crate::last_print_topic_info!(
+        "[{printer_log_id}] Connecting to printer ftp for 3mf fetch attempt {attempt} (connection try {connect_try}/{FTP_CONNECT_MAX_TRIES})"
+    );
     match ftps.connect().await {
         Ok(_) => {
             crate::last_print_topic_info!("[{printer_log_id}] Connected to printer ftp for 3mf fetch attempt {attempt}");
+        }
+        Err(err) if is_retryable_ftp_connect_error(&err) => {
+            return PrinterFtpAttemptResult::RetryableConnectFailure(err);
         }
         Err(err) => {
             crate::last_print_topic_error!(
