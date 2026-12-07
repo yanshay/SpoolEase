@@ -1738,6 +1738,17 @@ impl ViewModel {
         }
     }
 
+    /// Short material name ("PLA MAT") of the spool assigned to a slot, if that spool's material type
+    /// still matches what the printer reports for the slot.
+    fn slot_spool_short_material(&self, slot: &printer_domain::MaterialSlotSnapshot, printer_material: &str) -> Option<String> {
+        let spool = self.store.get_spool_by_id(slot.spool_id.as_ref()?)?;
+        spool
+            .material_type
+            .trim()
+            .eq_ignore_ascii_case(printer_material.trim())
+            .then(|| spool.short_material_name())
+    }
+
     fn ui_slot_from_snapshot(&self, slot: &printer_domain::MaterialSlotSnapshot, current: Option<&UiSlot>) -> UiSlot {
         let (filament_state, filament_colors, filament_has_alpha, material) = match &slot.filament {
             printer_domain::PrinterFilament::Known(filament) => {
@@ -1746,6 +1757,8 @@ impl ViewModel {
                 } else {
                     filament.material_type.as_str()
                 };
+                // the printer only reports the base type ("PLA"): show the loaded spool's subtype code too
+                let material = self.slot_spool_short_material(slot, material).unwrap_or_else(|| material.to_string());
                 (
                     crate::app::UiFilamentState::Known,
                     Self::non_empty_ui_colors(Self::ui_colors_from_color_codes(&filament.color_codes)),
@@ -2786,6 +2799,7 @@ impl ViewModel {
             .filter(|color| !color.is_empty())
             .collect::<Vec<_>>()
             .join(";");
+        let material_short_name = spool_rec.short_material_name();
         let record = UiSpoolRecord {
             added_full: spool_rec.added_full.unwrap_or_default(),
             // added_time: todo!(),
@@ -2860,6 +2874,7 @@ impl ViewModel {
             colors_has_alpha,
             weight_left,
             assigned_location,
+            material_short_name: material_short_name.into(),
         }
     }
 
