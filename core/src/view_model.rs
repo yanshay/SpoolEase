@@ -191,6 +191,9 @@ pub struct ViewModel {
     spool_tag_model: Rc<RefCell<spool_tag::SpoolTag>>,
     spool_scale_model: Rc<RefCell<spool_scale::SpoolScale>>,
     pub filament_staging: Rc<RefCell<FilamentStaging>>,
+    /// Set when a tag was found while a spool was staged: the "Reading" panel is held back until
+    /// the read result shows whether it is a re-read of the staged spool (see `on_tag_status`).
+    read_tag_found_deferred: bool,
     pub store: Rc<Store>,
     ui_selected_printer_id: Option<PrinterId>,
     ssdp_pub_sub: &'static SSDPPubSubChannel,
@@ -585,6 +588,7 @@ impl ViewModel {
             spool_scale_model: spool_scale_model.clone(),
             app_config: app_config.clone(),
             filament_staging: Rc::new(RefCell::new(FilamentStaging::new(store.clone()))),
+            read_tag_found_deferred: false,
             store,
             ui_selected_printer_id: None,
             ssdp_pub_sub,
@@ -2790,6 +2794,50 @@ impl ViewModel {
         None
     }
 
+    /// Stages a spool whose scanned tag is already in the store.
+    fn stage_scanned_store_spool(&self, spool_rec: SpoolRecord, hex_tag: String) {
+        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
+        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
+        self.display_filament_staging(true);
+        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+    }
+
+    /// A tag left on the reader (e.g. next to the scale) gets re-read over and over. While its spool
+    /// is the staged one, such re-reads are dropped without touching the UI: re-staging would pull
+    /// the user out of the staging operation they are in, and rebuilding the main panel would
+    /// restart the staging timeout. Once staging is cleared, the next scan stages it again.
+    /// The new-roll wizard keeps its own handling of extra tags.
+    fn try_ignore_rescan_of_staged_spool(&mut self, status: &Status) -> bool {
+        let Status::ReadSuccess(read_result) = status else {
+            return false;
+        };
+        let ui = self.ui_weak.unwrap();
+        let ui_app_state = ui.global::<crate::app::AppState>();
+        if ui_app_state.get_control_state() == crate::app::ControlState::NewTagScan {
+            return false;
+        }
+        let uid = match read_result {
+            spool_tag::ReadResult::TagInStore { uid }
+            | spool_tag::ReadResult::NDEF { uid, .. }
+            | spool_tag::ReadResult::BambulabTag { uid, .. }
+            | spool_tag::ReadResult::SnapmakerTag { uid, .. } => uid,
+        };
+        let hex_tag = hex::encode_upper(uid);
+        let Some(scanned_spool) = self.store.get_spool_by_hex_tag(&hex_tag) else {
+            return false;
+        };
+        if !self.filament_staging.borrow().spool_rec().is_some_and(|staged| staged.id == scanned_spool.id) {
+            return false;
+        }
+        debug!("Ignoring re-read of staged spool {} (tag {hex_tag})", scanned_spool.id);
+        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
+        self.read_tag_found_deferred = false;
+        if ui_app_state.get_control_state() == crate::app::ControlState::Reading {
+            ui_app_state.set_control_state(crate::app::ControlState::Ready);
+        }
+        true
+    }
+
     /// The final page of the new-roll flow accepts **one** extra tag (a Bambu spool's second tag).
     /// `definition` is the scanned tag's own filament data, when it carries any.
     /// Returns false to let the scan fall through to the normal new-tag workflow.
@@ -4561,7 +4609,17 @@ impl printer_domain::PrinterObserver for ViewModel {
 // Add support for technical PN532 severe errors reporting (when can't connect to device, etc.)
 impl SpoolTagObserver for ViewModel {
     fn on_tag_status(&mut self, status: &Status) {
-        if !matches!(status, Status::Failure(spool_tag::Failure::TagReadFailure)) {
+        if self.try_ignore_rescan_of_staged_spool(status) {
+            return;
+        }
+        // With a spool staged, hold back "Reading" (and the undim) until the result shows whether
+        // this is just a re-read of the staged spool.
+        let defer_read_found =
+            matches!(status, Status::FoundTagNowReading) && self.filament_staging.borrow().spool_rec().is_some();
+        if matches!(status, Status::ReadSuccess(_)) {
+            self.read_tag_found_deferred = false;
+        }
+        if !matches!(status, Status::Failure(spool_tag::Failure::TagReadFailure)) && !defer_read_found {
             // TagReadFailure separately without other events before could be just random error with PN532
             // and are ignored on the UI (since need an evenr prior to switch to read/write state, only then errors are considered)
             // So no point in turning on display
@@ -4586,7 +4644,12 @@ impl SpoolTagObserver for ViewModel {
         // let tag_timeout = self.app_config.borrow().tag_scan_timeout;
         match status {
             Status::FoundTagNowReading => {
-                ui.unwrap().global::<crate::app::AppState>().invoke_read_tag_found();
+                if defer_read_found {
+                    self.read_tag_found_deferred = true;
+                } else {
+                    self.read_tag_found_deferred = false;
+                    ui.unwrap().global::<crate::app::AppState>().invoke_read_tag_found();
+                }
             }
             Status::FoundTagNowWriting => {
                 ui.unwrap().global::<crate::app::AppState>().invoke_encode_tag_found();
@@ -4635,10 +4698,7 @@ impl SpoolTagObserver for ViewModel {
                         return;
                     }
                     if let Some(spool_rec) = self.store.get_spool_by_hex_tag(&hex_tag) {
-                        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
-                        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
-                        self.display_filament_staging(true);
-                        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+                        self.stage_scanned_store_spool(spool_rec, hex_tag);
                     } else {
                         error!("Tag scanned as in store, not found in store");
                     }
@@ -4656,10 +4716,7 @@ impl SpoolTagObserver for ViewModel {
                     if let Some(spool_rec) = self.store.get_spool_by_hex_tag(&hex_tag) {
                         debug!("Scanned Tag which is in store");
                         // Handling of tag in store, same as above
-                        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
-                        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
-                        self.display_filament_staging(true);
-                        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+                        self.stage_scanned_store_spool(spool_rec, hex_tag);
                     } else if let (Some(open_print_tag), Some(open_print_tag_str)) = (open_print_tag, open_print_tag_str) {
                         info!("Scanned an OpenPrintTag tag");
                         let candidate = open_print_tag.to_spool_rec().ok();
@@ -4689,10 +4746,7 @@ impl SpoolTagObserver for ViewModel {
                         return;
                     }
                     if let Some(spool_rec) = self.store.get_spool_by_hex_tag(&hex_tag) {
-                        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
-                        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
-                        self.display_filament_staging(true);
-                        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+                        self.stage_scanned_store_spool(spool_rec, hex_tag);
                     } else if let (Some(bambu_tag), Some(bambu_tag_str)) = (bambu_tag, bambu_tag_str) {
                         let candidate = bambu_tag.to_spool_rec();
                         let candidates = self.build_link_candidates(Some(&candidate), &hex_tag);
@@ -4715,10 +4769,7 @@ impl SpoolTagObserver for ViewModel {
                         return;
                     }
                     if let Some(spool_rec) = self.store.get_spool_by_hex_tag(&hex_tag) {
-                        self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Scanned);
-                        self.filament_staging.borrow_mut().set_scanned_tag_id(Some(hex_tag));
-                        self.display_filament_staging(true);
-                        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+                        self.stage_scanned_store_spool(spool_rec, hex_tag);
                     } else if let Some(tag_json) = tag_json {
                         let candidate = self.snapmaker_spool_record(&tag).ok();
                         let candidates = self.build_link_candidates(candidate.as_ref(), &hex_tag);
@@ -4740,6 +4791,12 @@ impl SpoolTagObserver for ViewModel {
                 ui.unwrap().global::<crate::app::AppState>().invoke_erasing_failure(text_str.into());
             }
             Status::Failure(spool_tag::Failure::TagReadFailure) => {
+                if self.read_tag_found_deferred {
+                    // The held-back "Reading" state is what lets read_tag_failed report the error.
+                    self.read_tag_found_deferred = false;
+                    self.framework.borrow().undim_display();
+                    ui.unwrap().global::<crate::app::AppState>().invoke_read_tag_found();
+                }
                 ui.unwrap()
                     .global::<crate::app::AppState>()
                     .invoke_read_tag_failed(SharedString::from("Error: Failed to Scan Tag"));
