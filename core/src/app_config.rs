@@ -364,14 +364,25 @@ pub enum UseAmsScan {
 #[derive(serde::Deserialize, serde::Serialize, PartialEq, Debug, Clone, Default)]
 pub struct PrinterConfig {
     pub name: Option<String>,
+    #[serde(default)]
+    pub stage_replaced_spools: ReplacedSpoolStaging,
     #[serde(flatten)]
     pub driver: PrinterDriverConfig,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Default)]
+pub enum ReplacedSpoolStaging {
+    #[default]
+    UseDefault,
+    On,
+    Off,
 }
 
 impl PrinterConfig {
     pub fn bambu(name: Option<String>, config: BambuPrinterConfig) -> Self {
         Self {
             name,
+            stage_replaced_spools: ReplacedSpoolStaging::UseDefault,
             driver: PrinterDriverConfig::Bambu(config),
         }
     }
@@ -379,6 +390,7 @@ impl PrinterConfig {
     pub fn fake(name: Option<String>, config: FakePrinterConfig) -> Self {
         Self {
             name,
+            stage_replaced_spools: ReplacedSpoolStaging::UseDefault,
             driver: PrinterDriverConfig::Fake(config),
         }
     }
@@ -386,6 +398,7 @@ impl PrinterConfig {
     pub fn snapmaker_u1(name: Option<String>, config: SnapmakerU1PrinterConfig) -> Self {
         Self {
             name,
+            stage_replaced_spools: ReplacedSpoolStaging::UseDefault,
             driver: PrinterDriverConfig::SnapmakerU1(config),
         }
     }
@@ -594,6 +607,7 @@ impl From<LegacyPrintersConfig> for PrintersConfig {
     fn from(v: LegacyPrintersConfig) -> Self {
         Self {
             printers: v.printers.into_iter().map(PrinterConfig::from).collect(),
+            ..Default::default()
         }
     }
 }
@@ -601,6 +615,25 @@ impl From<LegacyPrintersConfig> for PrintersConfig {
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 pub struct PrintersConfig {
     pub printers: Vec<PrinterConfig>,
+    pub stage_replaced_spools_default: Option<bool>,
+}
+
+impl PrintersConfig {
+    pub fn printer_by_id(&self, id: &PrinterId) -> Option<&PrinterConfig> {
+        self.printers.iter().find(|printer| printer.printer_id().as_ref() == Ok(id))
+    }
+
+    pub fn default_stage_replaced_spools(&self) -> bool {
+        self.stage_replaced_spools_default.unwrap_or(false)
+    }
+
+    pub fn stage_replaced_spools_enabled(&self, id: &PrinterId) -> bool {
+        match self.printer_by_id(id).map(|printer| printer.stage_replaced_spools).unwrap_or_default() {
+            ReplacedSpoolStaging::UseDefault => self.default_stage_replaced_spools(),
+            ReplacedSpoolStaging::On => true,
+            ReplacedSpoolStaging::Off => false,
+        }
+    }
 }
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 pub struct DefaultPrinterConfig {
@@ -764,7 +797,7 @@ impl AppConfig {
     pub fn new(framework: Rc<RefCell<Framework>>) -> Self {
         Self {
             framework,
-            configured_printers: PrintersConfig { printers: Vec::new() },
+            configured_printers: PrintersConfig::default(),
             configured_default_printer: DefaultPrinterConfig { printer_id: None },
             configured_scale: None,
             configured_local_scale_calibration: None,

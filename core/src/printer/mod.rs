@@ -591,11 +591,18 @@ pub enum PrinterEventKind {
     SlotTagScanned { slot_id: SlotId, tag_id: String, only_spool_id: bool },
     MaterialSlotPresenceChanged { changes: Vec<MaterialSlotPresenceChange> },
     /// The driver did not identify a spool; the app may assign its staged spool.
-    SlotStagingRequested { slot_id: SlotId, token: SlotLoadToken },
+    SlotStagingRequested {
+        slot_id: SlotId,
+        token: SlotLoadToken,
+        /// A physical removal in the same update takes precedence over an overwritten ID.
+        removed_spool_id: Option<String>,
+    },
     /// Result of a driver's local configuration request, not a printer acknowledgement.
     SlotConfigurationFinished {
         slot_id: SlotId,
         spool_id: String,
+        /// Only set for a live assignment that replaced a different ID.
+        displaced_spool_id: Option<String>,
         result: PrinterResult<SlotConfigurationOutcome>,
     },
 }

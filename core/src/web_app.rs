@@ -38,8 +38,8 @@ use shared::gcode_analysis_task::Fetch3mf;
 use crate::app_config::{
     AiProviderAvailability, AiProviderId, ApiTokenMetadata, AppConfig, BackupConfig, BackupStatus, BambuPrinterConfig, DefaultPrinterConfig,
     DeviceCertificateGenerationRequest, DeviceCertificateLeafRequest, DeviceCertificateStatus, FILAMENT_BRAND_NAMES, FakePrinterConfig,
-    PrinterConfig, PrinterDriverConfig, PrinterMode, PrintersConfig, SPOOLS_CATALOG, ScaleConfig, ScaleSourceConfig, SnapmakerU1PrinterConfig,
-    UseAmsScan,
+    PrinterConfig, PrinterDriverConfig, PrinterMode, PrintersConfig, ReplacedSpoolStaging, SPOOLS_CATALOG, ScaleConfig, ScaleSourceConfig,
+    SnapmakerU1PrinterConfig, UseAmsScan,
 };
 use crate::bambu::calibration::KInfo;
 use crate::printer::PrintControlCommand;
@@ -513,8 +513,10 @@ fn handle_printer_config_post(key: &'static RefCell<Vec<u8>>, state: ConsoleAppS
             .map(|serial| BambuPrinterConfig::printer_id_for_serial(serial).0)
     });
 
-    match state.app_config.borrow_mut().set_printers_config(
-        printers_config_dto.into(),
+    let mut app_config = state.app_config.borrow_mut();
+    let printers_config = printers_config_dto.into_config(&app_config.configured_printers);
+    match app_config.set_printers_config(
+        printers_config,
         DefaultPrinterConfig {
             printer_id: default_printer_id,
         },
@@ -531,6 +533,7 @@ fn handle_printer_config_get(key: &'static RefCell<Vec<u8>>, state: ConsoleAppSt
     let borrowed_app_config = state.app_config.borrow();
     let empty_printers_config = PrintersConfig {
         printers: alloc::vec![PrinterConfig::default()],
+        stage_replaced_spools_default: borrowed_app_config.configured_printers.stage_replaced_spools_default,
     };
     let no_configured_printers = borrowed_app_config.configured_printers.printers.is_empty();
     let printers = if no_configured_printers {
@@ -1629,6 +1632,7 @@ impl picoserve::response::chunked::Chunks for StoreBackupChunks {
 #[derive(serde::Deserialize, serde::Serialize)]
 struct PrinterConfigDTO {
     name: Option<String>,
+    stage_replaced_spools: Option<ReplacedSpoolStaging>,
     #[serde(flatten)]
     driver: PrinterDriverConfigDTO,
 }
@@ -1763,11 +1767,13 @@ impl From<&FakePrinterConfig> for FakePrinterConfigDTO {
 
 impl From<PrinterConfigDTO> for PrinterConfig {
     fn from(v: PrinterConfigDTO) -> Self {
-        match v.driver {
+        let mut printer = match v.driver {
             PrinterDriverConfigDTO::Bambu(bambu_config) => Self::bambu(v.name, bambu_config.into()),
             PrinterDriverConfigDTO::Fake(fake_config) => Self::fake(v.name, fake_config.into()),
             PrinterDriverConfigDTO::SnapmakerU1(config) => Self::snapmaker_u1(v.name, config.into()),
-        }
+        };
+        printer.stage_replaced_spools = v.stage_replaced_spools.unwrap_or_default();
+        printer
     }
 }
 impl From<&PrinterConfig> for PrinterConfigDTO {
@@ -1779,6 +1785,7 @@ impl From<&PrinterConfig> for PrinterConfigDTO {
         };
         Self {
             name: v.name.clone(),
+            stage_replaced_spools: Some(v.stage_replaced_spools),
             driver,
         }
     }
@@ -1788,17 +1795,30 @@ impl From<&PrinterConfig> for PrinterConfigDTO {
 struct PrintersConfigDTO {
     printers: Vec<PrinterConfigDTO>,
     default_printer_id: Option<String>,
+    stage_replaced_spools_default: Option<bool>,
     #[serde(default)]
     default_printer_serial: Option<String>,
 }
 encrypted_input!(PrintersConfigDTO);
-impl From<PrintersConfigDTO> for PrintersConfig {
-    fn from(v: PrintersConfigDTO) -> Self {
-        Self {
-            printers: v
+impl PrintersConfigDTO {
+    fn into_config(self, previous: &PrintersConfig) -> PrintersConfig {
+        PrintersConfig {
+            stage_replaced_spools_default: self.stage_replaced_spools_default.or(previous.stage_replaced_spools_default),
+            printers: self
                 .printers
                 .into_iter()
-                .map(PrinterConfig::from) // Convert each Printer to PrinterDTO
+                .map(|dto| {
+                    // The older config form omits this field; an explicit UseDefault clears an override.
+                    let keep_override = dto.stage_replaced_spools.is_none();
+                    let mut printer = PrinterConfig::from(dto);
+                    if keep_override
+                        && let Ok(id) = printer.printer_id()
+                        && let Some(old) = previous.printer_by_id(&id)
+                    {
+                        printer.stage_replaced_spools = old.stage_replaced_spools;
+                    }
+                    printer
+                })
                 .collect(),
         }
     }
@@ -1813,6 +1833,7 @@ impl From<&PrintersConfig> for PrintersConfigDTO {
                 .collect(),
             default_printer_serial: None,
             default_printer_id: None,
+            stage_replaced_spools_default: Some(v.default_stage_replaced_spools()),
         }
     }
 }

@@ -3,7 +3,7 @@ use super::snapmaker_rfid::{LoadAssignment, RfidLoad, RfidSettingsApplied, SlotL
 use super::snapmaker_usage::{EXTRUDERS, LoadIdentity, PrintConversion, U1Session, U1Usage, print_rate, queue_debit};
 use super::{
     MaterialSlotPresenceChange, MaterialSlotPresenceChangeKind, PrintState, PrinterChange, PrinterEvent, PrinterEventKind, PrinterFilament,
-    PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotId, SlotLoadToken, SlotState,
+    PrinterFilamentInfo, PrinterId, PrinterObserver, PrinterSnapshotState, SlotConfigurationOutcome, SlotId, SlotLoadToken, SlotState,
 };
 use crate::app_config::AppConfig;
 use crate::store::Store;
@@ -144,11 +144,21 @@ impl U1Runtime {
 
     fn assign_linked_spool(&self, commands: &U1CommandChannel, index: usize, spool_id: String, reconnect_generation: Option<u64>) {
         info!("[{}] Snapmaker U1 slot {} RFID matched spool {}", self.number, index + 1, spool_id);
+        let displaced_spool_id = if reconnect_generation.is_none() {
+            self.assigned_spool(index).filter(|id| id != &spool_id)
+        } else {
+            None
+        };
         let result = self.configure_tagged_spool(commands, index, &spool_id, reconnect_generation.is_some());
         if let Some(generation) = reconnect_generation {
             self.finish_reconciliation(index, generation, Some(&spool_id));
         }
-        self.notify(PrinterEventKind::SlotConfigurationFinished { slot_id: Self::slot_id(index), spool_id, result });
+        self.notify(PrinterEventKind::SlotConfigurationFinished {
+            slot_id: Self::slot_id(index),
+            spool_id,
+            displaced_spool_id: displaced_spool_id.filter(|_| result == Ok(SlotConfigurationOutcome::SpoolAssigned)),
+            result,
+        });
     }
 
     pub(super) fn snapshot(&self) -> super::PrinterSnapshot {
@@ -195,7 +205,7 @@ impl U1Runtime {
         rfid_info: &mut [Option<Value>; 4],
         tracked: &mut [U1SlotLoaded; 4],
         reconciled: &mut [bool; 4],
-    ) {
+    ) -> Option<String> {
         let previous_snapshot = self.state.clone_snapshot();
         let mut snapshot = previous_snapshot.clone();
         let mut changes = Vec::new();
@@ -595,6 +605,9 @@ impl U1Runtime {
         } else if usage_changed {
             self.state.mark_dirty();
         }
+        let removed_spool_id = changes.iter()
+            .filter(|(_, change)| change.change == MaterialSlotPresenceChangeKind::Removed)
+            .find_map(|(_, change)| change.spool_id.clone());
         if !changes.is_empty() {
             // Match the app's existing rule: only a single insertion triggers assignment.
             let mut insertions = changes.iter_mut().filter(|(_, change)| change.change == MaterialSlotPresenceChangeKind::Inserted);
@@ -606,6 +619,7 @@ impl U1Runtime {
             let changes = changes.into_iter().map(|(_, change)| change).collect();
             self.notify(PrinterEventKind::MaterialSlotPresenceChanged { changes });
         }
+        removed_spool_id
     }
 }
 
@@ -903,7 +917,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                         debug!("TEMP: U1 {} T{head} first accepted E after switch: {e:.3} mm", runtime.number);
                         waiting_for_switch_sample = false;
                     }
-                    runtime.apply(&current, false, motion, eventtime, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
+                    let removed_spool_id = runtime.apply(&current, false, motion, eventtime, &mut armed, &mut previous_actions, &mut previous_operations, &mut rfid, &mut rfid_info, &mut tracked, &mut reconciled);
                     reconcile_connect_tags(&runtime, &commands, &current, &rfid, &connect_tag_generations, &mut connect_tags_pending);
                     for (index, applied) in rfid_settings.into_iter().enumerate() {
                         if let Some(applied) = applied {
@@ -920,6 +934,7 @@ pub(super) async fn snapmaker_u1_messages_task(runtime: Rc<U1Runtime>, channel: 
                                 LoadAssignment::Staging => runtime.notify(PrinterEventKind::SlotStagingRequested {
                                     slot_id: U1Runtime::slot_id(index),
                                     token: SlotLoadToken(token),
+                                    removed_spool_id: removed_spool_id.clone(),
                                 }),
                             }
                         }

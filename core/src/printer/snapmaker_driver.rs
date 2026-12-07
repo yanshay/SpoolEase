@@ -212,7 +212,7 @@ impl U1Runtime {
         }
     }
 
-    fn assigned_spool(&self, index: usize) -> Option<String> {
+    pub(super) fn assigned_spool(&self, index: usize) -> Option<String> {
         self.state.with_snapshot(|snapshot| snapshot.slot_groups.first()?.slots.get(index)?.spool_id.clone())
     }
 

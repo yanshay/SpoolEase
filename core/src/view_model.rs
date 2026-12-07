@@ -1660,6 +1660,30 @@ impl ViewModel {
             .unwrap_or_else(|| slot_id.to_string())
     }
 
+    fn assigned_slot_spool_id(&self, printer_id: &PrinterId, slot_id: &SlotId) -> Option<String> {
+        let manager = self.printer_manager.borrow();
+        let state = manager.snapshot_state_at(manager.index_by_id(printer_id)?)?;
+        state.with_snapshot(|snapshot| {
+            snapshot
+                .slot_groups
+                .iter()
+                .flat_map(|group| &group.slots)
+                .find(|slot| slot.id == *slot_id)
+                .and_then(|slot| slot.spool_id.clone())
+        })
+    }
+
+    fn dispatch_slot_assignment(
+        &self, printer_id: &PrinterId, slot_id: &SlotId, spool: &FullSpoolRecord, temps: FilamentTemps, mode: SlotAssignMode,
+    ) -> printer_domain::PrinterResult<Option<String>> {
+        let displaced_spool_id = self.assigned_slot_spool_id(printer_id, slot_id).filter(|id| id != &spool.spool_rec.id);
+        self.printer_manager.borrow_mut().dispatch_by_id(
+            printer_id,
+            PrinterCommand::AssignMaterialToSlot { slot_id: slot_id.clone(), spool: spool.clone(), temps, mode },
+        )?;
+        Ok(displaced_spool_id)
+    }
+
     fn update_slot_groups_from_selected_printer(&self) {
         let selected_snapshot = self
             .ui_selected_printer_id
@@ -2101,23 +2125,19 @@ impl ViewModel {
             return;
         };
 
-        let dispatch_result = {
-            self.printer_manager.borrow_mut().dispatch_at(
-                manager_index,
-                PrinterCommand::AssignMaterialToSlot {
-                    slot_id: SlotId::new(slot_id),
-                    spool: full_spool_rec.clone(),
-                    temps: FilamentTemps {
-                        nozzle_min_c: Some(filament_info.nozzle_temp_low as u32),
-                        nozzle_max_c: Some(filament_info.nozzle_temp_high as u32),
-                    },
-                    mode: SlotAssignMode::WritePrinterMaterial,
-                },
-            )
-        };
+        let dispatch_result = self.dispatch_slot_assignment(
+            &snapshot.id,
+            &SlotId::new(slot_id),
+            &full_spool_rec,
+            FilamentTemps {
+                nozzle_min_c: Some(filament_info.nozzle_temp_low as u32),
+                nozzle_max_c: Some(filament_info.nozzle_temp_high as u32),
+            },
+            SlotAssignMode::WritePrinterMaterial,
+        );
 
         match dispatch_result {
-            Ok(()) => {
+            Ok(displaced_spool_id) => {
                 if !full_spool_rec.spool_rec.actual_location.is_empty() {
                     let mut spool_rec = Box::new(full_spool_rec.spool_rec.clone());
                     spool_rec.actual_location = String::new();
@@ -2126,8 +2146,7 @@ impl ViewModel {
                         message_box: None,
                     });
                 }
-                self.filament_staging.borrow_mut().clear();
-                ui.invoke_empty_spool_staging();
+                self.finish_staging_slot_assignment(&snapshot.id, displaced_spool_id.as_deref(), None);
                 self.update_slot_groups_from_selected_printer();
                 let target_printer_id = self.printer_id_for_manager_index(manager_index).unwrap_or_default();
                 ui.invoke_slot_update_succeeded(
@@ -2169,7 +2188,7 @@ impl ViewModel {
     }
 
     fn stage_unassigned_slot_if_possible(&self, slot_id: &str) {
-        if ![StagingOrigin::Empty, StagingOrigin::Unloaded].contains(self.filament_staging.borrow().origin()) {
+        if self.has_staged_spool() {
             return;
         }
 
@@ -2182,16 +2201,46 @@ impl ViewModel {
             .flat_map(|group| group.slots.iter())
             .find(|slot| slot.id.as_str() == slot_id)
             .and_then(|slot| slot.spool_id.as_ref());
-        let Some(spool_id) = spool_id else {
-            return;
-        };
+        if let Some(spool_id) = spool_id {
+            self.stage_unloaded_spool_with_ext(spool_id);
+        }
+    }
+
+    fn stage_unloaded_spool(&self, spool_id: &str) -> bool {
+        if self.has_staged_spool() {
+            return false;
+        }
         let Some(spool_rec) = self.store.get_spool_by_id(spool_id) else {
-            return;
+            return false;
         };
 
         self.filament_staging.borrow_mut().set_spool_record(spool_rec, StagingOrigin::Unloaded);
         self.display_filament_staging(true);
-        let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+        true
+    }
+
+    fn stage_unloaded_spool_with_ext(&self, spool_id: &str) -> bool {
+        if self.stage_unloaded_spool(spool_id) {
+            let _ = self.dispatch_async_task(AppAsyncTaskRequest::SetStagingRecExt {});
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stage_replaced_slot_spool(&self, printer_id: &PrinterId, displaced_spool_id: Option<&str>) -> bool {
+        let Some(spool_id) = displaced_spool_id else { return false };
+        let enabled = self.app_config.borrow().configured_printers.stage_replaced_spools_enabled(printer_id);
+        enabled && self.stage_unloaded_spool_with_ext(spool_id)
+    }
+
+    fn finish_staging_slot_assignment(&self, printer_id: &PrinterId, displaced_spool_id: Option<&str>, removed_spool_id: Option<&str>) {
+        self.filament_staging.borrow_mut().clear();
+        // A physical removal takes precedence and is not controlled by the replacement setting.
+        let staged_removal = displaced_spool_id.is_some() && removed_spool_id.is_some_and(|id| self.stage_unloaded_spool_with_ext(id));
+        if !staged_removal && !self.stage_replaced_slot_spool(printer_id, displaced_spool_id) {
+            self.ui_weak.unwrap().global::<crate::app::AppState>().invoke_empty_spool_staging();
+        }
     }
 
     fn ui_dispatch_slot_command(
@@ -3365,8 +3414,13 @@ impl ViewModel {
         if let Some(spool_id) = spool_id {
             let store = view_model.borrow().store.clone();
             if let Ok(spool_rec_ext) = store.get_spool_ext_by_id(&spool_id).await {
-                view_model.borrow().filament_staging.borrow_mut().set_spool_record_ext(spool_rec_ext);
-                view_model.borrow().display_filament_staging(false);
+                let vm = view_model.borrow();
+                let mut staging = vm.filament_staging.borrow_mut();
+                if staging.spool_rec().is_some_and(|spool| spool.id == spool_id) {
+                    staging.set_spool_record_ext(spool_rec_ext);
+                    drop(staging);
+                    vm.display_filament_staging(false);
+                }
             }
         }
     }
@@ -3515,6 +3569,7 @@ impl ViewModel {
         slot_id: SlotId,
         spool_id: String,
         only_spool_id: bool,
+        reapply_only_if_current: bool,
     ) {
         let (manager_index, snapshot) = match view_model.borrow().printer_snapshot_by_id(&printer_id) {
             Some(snapshot) => snapshot,
@@ -3590,15 +3645,12 @@ impl ViewModel {
                     nozzle_min_c: Some(filament_info.nozzle_temp_low as u32),
                     nozzle_max_c: Some(filament_info.nozzle_temp_high as u32),
                 };
-                view_model.borrow().printer_manager.borrow_mut().dispatch_by_id(
-                    &printer_id,
-                    PrinterCommand::AssignMaterialToSlot {
-                        slot_id: slot_id.clone(),
-                        spool: full_spool_rec.clone(),
-                        temps,
-                        mode,
-                    },
-                )
+                let vm = view_model.borrow();
+                // The insertion event can only reapply the assignment it observed.
+                if reapply_only_if_current && vm.assigned_slot_spool_id(&printer_id, &slot_id).as_deref() != Some(spool_id.as_str()) {
+                    return;
+                }
+                vm.dispatch_slot_assignment(&printer_id, &slot_id, &full_spool_rec, temps, mode)
             } else {
                 error!("Failed to resolve filament temps for spool {spool_id}");
                 ui_app_state.invoke_slot_operation_failed(
@@ -3609,7 +3661,8 @@ impl ViewModel {
                 return;
             };
             match dispatch_result {
-                Ok(()) => {
+                Ok(displaced_spool_id) => {
+                    view_model.borrow().stage_replaced_slot_spool(&printer_id, displaced_spool_id.as_deref());
                     if !full_spool_rec.spool_rec.actual_location.is_empty() {
                         let mut spool_rec = Box::new(full_spool_rec.spool_rec.clone());
                         spool_rec.actual_location = String::new();
@@ -3647,7 +3700,9 @@ impl ViewModel {
         }
     }
 
-    async fn configure_staging_to_slot_async(view_model: Rc<RefCell<ViewModel>>, printer_id: PrinterId, slot_id: SlotId) {
+    async fn configure_staging_to_slot_async(
+        view_model: Rc<RefCell<ViewModel>>, printer_id: PrinterId, slot_id: SlotId, removed_spool_id: Option<&str>,
+    ) {
         let (manager_index, snapshot) = match view_model.borrow().printer_snapshot_by_id(&printer_id) {
             Some(snapshot) => snapshot,
             None => {
@@ -3698,21 +3753,19 @@ impl ViewModel {
             return;
         };
 
-        let dispatch_result = view_model.borrow().printer_manager.borrow_mut().dispatch_by_id(
+        let dispatch_result = view_model.borrow().dispatch_slot_assignment(
             &printer_id,
-            PrinterCommand::AssignMaterialToSlot {
-                slot_id: slot_id.clone(),
-                spool: full_spool_rec.clone(),
-                temps: FilamentTemps {
-                    nozzle_min_c: Some(filament_info.nozzle_temp_low as u32),
-                    nozzle_max_c: Some(filament_info.nozzle_temp_high as u32),
-                },
-                mode: SlotAssignMode::WritePrinterMaterial,
+            &slot_id,
+            &full_spool_rec,
+            FilamentTemps {
+                nozzle_min_c: Some(filament_info.nozzle_temp_low as u32),
+                nozzle_max_c: Some(filament_info.nozzle_temp_high as u32),
             },
+            SlotAssignMode::WritePrinterMaterial,
         );
 
         match dispatch_result {
-            Ok(()) => {
+            Ok(displaced_spool_id) => {
                 if !full_spool_rec.spool_rec.actual_location.is_empty() {
                     let mut spool_rec = Box::new(full_spool_rec.spool_rec.clone());
                     spool_rec.actual_location = String::new();
@@ -3721,8 +3774,7 @@ impl ViewModel {
                         message_box: None,
                     });
                 }
-                view_model.borrow().filament_staging.borrow_mut().clear();
-                ui_app_state.invoke_empty_spool_staging();
+                view_model.borrow().finish_staging_slot_assignment(&printer_id, displaced_spool_id.as_deref(), removed_spool_id);
 
                 let selected_manager_index = {
                     let view_model_borrow = view_model.borrow();
@@ -3756,7 +3808,7 @@ impl ViewModel {
         {
             info!("Single slot {} is loading now", inserted_change.slot_id.as_str());
             if view_model.borrow().has_staged_spool() {
-                Self::assign_staging_on_load(view_model.clone(), printer_id.clone(), inserted_change.slot_id.clone()).await;
+                Self::assign_staging_on_load(view_model.clone(), printer_id.clone(), inserted_change.slot_id.clone(), None).await;
             } else if let Some(spool_id) = &inserted_change.spool_id {
                 Self::configure_slot_with_spool_async(
                     view_model.clone(),
@@ -3764,6 +3816,7 @@ impl ViewModel {
                     inserted_change.slot_id.clone(),
                     spool_id.clone(),
                     false,
+                    true,
                 )
                 .await;
             }
@@ -3771,27 +3824,12 @@ impl ViewModel {
 
         let removed_spool_id = changes
             .iter()
-            .find(|change| change.change == MaterialSlotPresenceChangeKind::Removed)
-            .and_then(|change| change.spool_id.clone());
-        if let Some(spool_id) = removed_spool_id {
-            let can_stage_removed_spool = {
-                let view_model_borrow = view_model.borrow();
-                [StagingOrigin::Empty, StagingOrigin::Unloaded].contains(view_model_borrow.filament_staging.borrow().origin())
-            };
-            let spool_rec = if can_stage_removed_spool {
-                view_model.borrow().store.get_spool_by_id(&spool_id)
-            } else {
-                None
-            };
-            if let Some(spool_rec) = spool_rec {
-                view_model
-                    .borrow()
-                    .filament_staging
-                    .borrow_mut()
-                    .set_spool_record(spool_rec, StagingOrigin::Unloaded);
-                view_model.borrow().display_filament_staging(true);
-                Self::set_staging_rec_ext_async(view_model.clone()).await;
-            }
+            .filter(|change| change.change == MaterialSlotPresenceChangeKind::Removed)
+            .find_map(|change| change.spool_id.as_deref());
+        if let Some(spool_id) = removed_spool_id
+            && view_model.borrow().stage_unloaded_spool(spool_id)
+        {
+            Self::set_staging_rec_ext_async(view_model.clone()).await;
         }
     }
 
@@ -3799,9 +3837,11 @@ impl ViewModel {
         !matches!(self.filament_staging.borrow().origin(), StagingOrigin::Unloaded | StagingOrigin::Empty)
     }
 
-    async fn assign_staging_on_load(view_model: Rc<RefCell<ViewModel>>, printer_id: PrinterId, slot_id: SlotId) {
+    async fn assign_staging_on_load(
+        view_model: Rc<RefCell<ViewModel>>, printer_id: PrinterId, slot_id: SlotId, removed_spool_id: Option<&str>,
+    ) {
         view_model.borrow().ui_weak.unwrap().global::<crate::app::AppState>().invoke_spool_loaded_when_staging_loaded();
-        Self::configure_staging_to_slot_async(view_model, printer_id, slot_id).await;
+        Self::configure_staging_to_slot_async(view_model, printer_id, slot_id, removed_spool_id).await;
     }
 
     pub fn get_spools_in_printers(&self) -> HashMap<String, String> {
@@ -4078,19 +4118,20 @@ impl ViewModel {
                 only_spool_id,
             } => self.handle_slot_tag_scanned(&printer_id, &slot_id, &tag_id, only_spool_id),
             PrinterEventKind::MaterialSlotPresenceChanged { changes } => self.handle_material_slot_presence_changed(&printer_id, changes),
-            PrinterEventKind::SlotStagingRequested { slot_id, token } => {
+            PrinterEventKind::SlotStagingRequested { slot_id, token, removed_spool_id } => {
                 if self.has_staged_spool() {
-                    let _ = self.dispatch_async_task(AppAsyncTaskRequest::AssignStagingOnLoad { printer_id, slot_id, token });
+                    let _ = self.dispatch_async_task(AppAsyncTaskRequest::AssignStagingOnLoad { printer_id, slot_id, token, removed_spool_id });
                 }
             }
-            PrinterEventKind::SlotConfigurationFinished { slot_id, spool_id, result } => {
-                self.handle_slot_configuration_finished(&printer_id, &slot_id, &spool_id, result);
+            PrinterEventKind::SlotConfigurationFinished { slot_id, spool_id, displaced_spool_id, result } => {
+                self.handle_slot_configuration_finished(&printer_id, &slot_id, &spool_id, displaced_spool_id.as_deref(), result);
             }
         }
     }
 
     fn handle_slot_configuration_finished(
-        &self, printer_id: &PrinterId, slot_id: &SlotId, spool_id: &str, result: printer_domain::PrinterResult<SlotConfigurationOutcome>,
+        &self, printer_id: &PrinterId, slot_id: &SlotId, spool_id: &str, displaced_spool_id: Option<&str>,
+        result: printer_domain::PrinterResult<SlotConfigurationOutcome>,
     ) {
         if result == Ok(SlotConfigurationOutcome::Unchanged) {
             return;
@@ -4101,6 +4142,7 @@ impl ViewModel {
         let ui = ui_handle.global::<crate::app::AppState>();
         match result {
             Ok(outcome) => {
+                self.stage_replaced_slot_spool(printer_id, displaced_spool_id);
                 if outcome == SlotConfigurationOutcome::SpoolAssigned
                     && let Some(mut spool) = self.store.get_spool_by_id(spool_id)
                     && !spool.actual_location.is_empty()
@@ -5536,7 +5578,12 @@ enum AppAsyncTaskRequest {
         printer_id: PrinterId,
         changes: Vec<MaterialSlotPresenceChange>,
     },
-    AssignStagingOnLoad { printer_id: PrinterId, slot_id: SlotId, token: SlotLoadToken },
+    AssignStagingOnLoad {
+        printer_id: PrinterId,
+        slot_id: SlotId,
+        token: SlotLoadToken,
+        removed_spool_id: Option<String>,
+    },
     ImportDefinitionTagToInventory {
         tag_definition_type: String,
         tag_definition_info: String,
@@ -5590,17 +5637,17 @@ pub async fn app_async_task(view_model: Rc<RefCell<ViewModel>>) {
                 slot_id,
                 spool_id,
                 only_spool_id,
-            } => ViewModel::configure_slot_with_spool_async(view_model.clone(), printer_id, slot_id, spool_id, only_spool_id).await,
+            } => ViewModel::configure_slot_with_spool_async(view_model.clone(), printer_id, slot_id, spool_id, only_spool_id, false).await,
             AppAsyncTaskRequest::HandleMaterialSlotPresenceChanged { printer_id, changes } => {
                 ViewModel::handle_material_slot_presence_changed_async(view_model.clone(), printer_id, changes).await
             }
-            AppAsyncTaskRequest::AssignStagingOnLoad { printer_id, slot_id, token } => {
+            AppAsyncTaskRequest::AssignStagingOnLoad { printer_id, slot_id, token, removed_spool_id } => {
                 let use_staging = {
                     let vm = view_model.borrow();
                     vm.has_staged_spool() && vm.printer_manager.borrow().is_current_slot_load(&printer_id, &slot_id, token)
                 };
                 if use_staging {
-                    ViewModel::assign_staging_on_load(view_model.clone(), printer_id, slot_id).await;
+                    ViewModel::assign_staging_on_load(view_model.clone(), printer_id, slot_id, removed_spool_id.as_deref()).await;
                 }
             }
             AppAsyncTaskRequest::ImportDefinitionTagToInventory {
