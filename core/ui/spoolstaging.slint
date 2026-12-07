@@ -96,7 +96,8 @@ export component SpoolStaging inherits Rectangle {
                             Text {
                                 horizontal-alignment: center;
                                 font-size: 20px;
-                                text: AppState.spool-staging-info.spool-record.material-type;
+                                text: AppState.spool-staging-info.material-short-name;
+                                wrap: word-wrap;
                                 color: Utils.contrasting_color(stripe-color);
                             }
 
@@ -132,7 +133,8 @@ export component SpoolStaging inherits Rectangle {
                     Text {
                         horizontal-alignment: center;
                         font-size: 20px;
-                        text: AppState.spool-staging-info.spool-record.material-type;
+                        text: AppState.spool-staging-info.material-short-name;
+                        wrap: word-wrap;
                         color: filament-box.staging-text-color;
                     }
 
