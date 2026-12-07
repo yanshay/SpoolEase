@@ -1,0 +1,190 @@
+// Design-time preview harness for the main screen: printer slots on top, staging box and
+// control panel at the bottom. Mainly for checking that the staging box text fits, such as the
+// material short name ("PETG MAT", "PLA SIL+", "ASA-AERO") at each display size.
+//
+// NOT part of the firmware: build.rs compiles ui/appwindow.slint only, and nothing in that
+// tree imports this file. Open it directly in the Slint previewer / VS Code extension; the top
+// strip switches the staged sample and the display size.
+//
+// The mock state below must stay in sync with what Rust actually pushes into AppState. In
+// particular material-short-name comes from SpoolRecord::short_material_name and weight-left
+// from ui_get_spool_record_display ("824g"); the samples hard-code their output.
+//
+// Only the primary slot groups are mocked: the side panel (external / AMS-HT) is not available
+// on every branch this file is used on. Nothing here is backed by Rust, so presses that call
+// AppBackend do nothing.
+
+import { MyButton } from "../framework/widgets.slint";
+import { FrameworkState } from "../framework/framework.slint";
+import {
+    AppState,
+    AppConsts,
+    ControlState,
+    SpoolStagingState,
+    SpoolScaleState,
+    UiSpoolRecordDisplay,
+    UiSlotGroup,
+    UiSlotGroupKind,
+    UiSlotState,
+    UiFilamentState,
+    UiPrinterKind,
+} from "../app.slint";
+import { Slots } from "../slots.slint";
+import { ControlPanel } from "../controlpanel.slint";
+
+export component MainScreenPreview inherits Rectangle {
+    width: FrameworkState.display-width;
+    height: FrameworkState.display-height + 60px; // device screen + 60px control strip
+
+    property <[UiSpoolRecordDisplay]> staging-samples: [
+        {
+            spool-record: { id: "42", material-type: "PLA", material-subtype: "Matte", brand: "Bambu", color-name: "Charcoal", ext-has-k: true, weight-core: 250 },
+            material-short-name: "PLA MAT",
+            color: #3b3b3b,
+            colors: [#3b3b3b],
+            weight-left: "824g",
+        },
+        {
+            spool-record: { id: "1234", material-type: "PETG", material-subtype: "Matte", brand: "Bambu", color-name: "Marine Blue", ext-has-k: true, weight-core: 250 },
+            material-short-name: "PETG MAT",
+            color: #3a6ea5,
+            colors: [#3a6ea5],
+            weight-left: "1000g",
+        },
+        {
+            spool-record: { id: "7", material-type: "TPU", material-subtype: "95A HF", brand: "Bambu", color-name: "White" },
+            material-short-name: "TPU 95A",
+            color: #f2f2f2,
+            colors: [#f2f2f2],
+            weight-left: "",
+        },
+        {
+            spool-record: { id: "315", material-type: "PLA", material-subtype: "Silk+", brand: "Bambu", color-name: "Gold-Silver-Copper", weight-core: 250 },
+            material-short-name: "PLA SIL+",
+            color: #d4af37,
+            colors: [#d4af37, #c0c0c0, #b87333],
+            weight-left: "512.5g",
+        },
+        {
+            spool-record: { id: "88", material-type: "ASA-AERO", material-subtype: "", brand: "Bambu", color-name: "White", weight-core: 250 },
+            material-short-name: "ASA-AERO",
+            color: #e8e8e8,
+            colors: [#e8e8e8],
+            weight-left: "95g",
+        },
+    ];
+    property <int> sample-index: 0;
+    property <bool> staging-empty: false;
+
+    property <[UiSlotGroup]> mock-slot-groups: [
+        {
+            id: "0",
+            name: "AMS 1",
+            short-name: "A",
+            kind: UiSlotGroupKind.InternalChanger,
+            slots: [
+                { id: "0", name: "A1", state: UiSlotState.Ready, state-label: "Ready", filament: { state: UiFilamentState.Known, colors: [#3b3b3b], material: "PLA MAT" }, spool-colors: [#3b3b3b], k: "0.020", tagged: true, weight-display: "824g", spool-id: "42" },
+                { id: "1", name: "A2", state: UiSlotState.Loaded, state-label: "Loaded", filament: { state: UiFilamentState.Known, colors: [#3a6ea5], material: "PETG MAT" }, spool-colors: [#3a6ea5], k: "0.040", tagged: true, weight-display: "1000g", spool-id: "1234" },
+                { id: "2", name: "A3", state: UiSlotState.Ready, state-label: "Ready", filament: { state: UiFilamentState.Known, colors: [#d4af37, #c0c0c0, #b87333], material: "PLA SIL+" }, spool-colors: [#d4af37, #c0c0c0, #b87333], weight-display: "512g", spool-id: "315" },
+                { id: "3", name: "A4", state: UiSlotState.Empty, state-label: "Empty" },
+            ],
+        },
+        {
+            id: "254",
+            name: "External",
+            short-name: "Ext",
+            kind: UiSlotGroupKind.External,
+            slots: [
+                { id: "254", name: "Ext", state: UiSlotState.Ready, state-label: "Ready", filament: { state: UiFilamentState.Known, colors: [#f2f2f2], material: "TPU 95A" }, spool-colors: [#f2f2f2], spool-id: "7" },
+            ],
+        },
+    ];
+
+    init => {
+        AppState.available-printers = [{ id: "p1", name: "X1C", connected: true, kind: UiPrinterKind.Bambu }];
+        AppState.curr-printer = 0;
+        AppState.primary-slot-groups = mock-slot-groups;
+        AppState.slot-groups-loading = false;
+        AppState.spool-scale-state = SpoolScaleState.Loaded;
+        AppState.spool-scale-weight = 1036;
+        AppState.spool-scale-weight-stable = true;
+        AppState.control-state = ControlState.Ready;
+        show-sample(0);
+    }
+
+    function show-sample(index: int) {
+        sample-index = index;
+        staging-empty = false;
+        AppState.spool-staging-info = staging-samples[index];
+        AppState.spool-staging-state = SpoolStagingState.Scanned;
+    }
+
+    function show-empty-staging() {
+        staging-empty = true;
+        AppState.spool-staging-info = { };
+        AppState.spool-staging-state = SpoolStagingState.Empty;
+    }
+
+    function set-display-size(display-width: length, display-height: length) {
+        FrameworkState.display-width = display-width;
+        FrameworkState.display-height = display-height;
+    }
+
+    VerticalLayout {
+        Rectangle {
+            background: #f97316;
+            height: 60px;
+            VerticalLayout {
+                padding: 2px;
+                spacing: 2px;
+                HorizontalLayout {
+                    height: 26px;
+                    spacing: 2px;
+                    for sample[index] in staging-samples: MyButton {
+                        text: sample.material-short-name;
+                        pushed: !staging-empty && sample-index == index;
+                        pressed => { show-sample(index); }
+                    }
+                    MyButton { text: "Empty"; pushed: staging-empty; pressed => { show-empty-staging(); } }
+                }
+                HorizontalLayout {
+                    height: 26px;
+                    spacing: 2px;
+                    MyButton { text: "480x320"; pushed: FrameworkState.display-width == 480px; pressed => { set-display-size(480px, 320px); } }
+                    MyButton { text: "800x480"; pushed: FrameworkState.display-width == 800px; pressed => { set-display-size(800px, 480px); } }
+                    MyButton { text: "Ready"; pushed: AppState.control-state == ControlState.Ready; pressed => { AppState.control-state = ControlState.Ready; } }
+                    MyButton {
+                        text: "Post Action";
+                        pushed: AppState.control-state == ControlState.PostAction;
+                        pressed => {
+                            AppState.user-message = "Tag Scanned to Staging";
+                            AppState.control-state = ControlState.PostAction;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Same structure as page1 in appwindow.slint.
+        Rectangle {
+            width: FrameworkState.display-width;
+            height: FrameworkState.display-height;
+            background: white;
+            VerticalLayout {
+                alignment: stretch;
+                Rectangle {
+                    VerticalLayout {
+                        Slots {
+                            width: FrameworkState.display-width;
+                        }
+                    }
+                }
+
+                ControlPanel {
+                    staging-section-width: (FrameworkState.display-width - 4 * AppConsts.trays-spacing) / 5;
+                    button-width: self.staging-section-width;
+                }
+            }
+        }
+    }
+}
