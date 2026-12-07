@@ -1,5 +1,5 @@
 import { FrameworkState } from "framework/framework.slint";
-import { MyButton, Title } from "framework/widgets.slint";
+import { MyButton, Title, WizardButtons } from "framework/widgets.slint";
 import { AppBackend, AppState, ControlState, SpoolStagingState, UiFilamentState, UiSlot, UiSpoolRecordDisplay } from "app.slint";
 import { SpoolDisplay, MultiColorTitle } from "spool-display.slint";
 import { SlotDisplay } from "slot-display.slint";
@@ -10,7 +10,7 @@ enum SlotDisplayTab {
 }
 
 component SlotDisplayStep inherits Rectangle {
-    callback more-clicked();
+    callback back-clicked();
     in property <UiSlot> slot;
     property <string> spool-id: slot.spool-id;
     property <SlotDisplayTab> tab: spool-id != "" ? SlotDisplayTab.Spool : SlotDisplayTab.Slot;
@@ -54,26 +54,15 @@ component SlotDisplayStep inherits Rectangle {
             slot: root.slot;
         }
 
-        HorizontalLayout {
-            vertical-stretch: 0;
-            height: 56px;
-            MyButton {
-                visible: false;
-                text: "Unload";
+        WizardButtons {
+            back-enabled: true;
+            next-placeholder: true;
+            cancel-text: "Close";
+            back-clicked => {
+                root.back-clicked();
             }
-
-            MyButton {
-                text: "More...";
-                clicked => {
-                    more-clicked();
-                }
-            }
-
-            MyButton {
-                text: "Close";
-                clicked => {
-                    AppState.control-state = ControlState.Ready;
-                }
+            cancel-clicked => {
+                AppState.control-state = ControlState.Ready;
             }
         }
     }
@@ -81,6 +70,7 @@ component SlotDisplayStep inherits Rectangle {
 
 component OperationSelectionStep inherits Rectangle {
     background: white;
+    callback details-clicked();
     in property <UiSlot> slot;
 
     VerticalLayout {
@@ -143,36 +133,41 @@ component OperationSelectionStep inherits Rectangle {
             }
         }
 
-        HorizontalLayout {
-            MyButton {
-                height: 56px;
-                text: "Cancel";
-                clicked => {
-                    AppState.control-state = ControlState.Ready;
-                }
+        WizardButtons {
+            next-text: "Details";
+            next-enabled: slot.filament.state == UiFilamentState.Known || slot.spool-id != "";
+            cancel-text: "Close";
+            next-clicked => {
+                root.details-clicked();
+            }
+            cancel-clicked => {
+                AppState.control-state = ControlState.Ready;
             }
         }
     }
 }
 
 enum SlotOperationsPage {
-  SpoolDisplay,
   OperationSelection,
+  Details,
 }
 
 export component TrayOperations inherits Rectangle {
     background: white;
     property <UiSlot> slot: AppState.selected-slot;
-    property <SlotOperationsPage> page: slot.filament.state == UiFilamentState.Known || slot.spool-id != "" ? SlotOperationsPage.SpoolDisplay : SlotOperationsPage.OperationSelection;
-
-    if page == SlotOperationsPage.SpoolDisplay: SlotDisplayStep {
-        slot: root.slot;
-        more-clicked => {
-            page = SlotOperationsPage.OperationSelection;
-        }
-    }
+    property <SlotOperationsPage> page: SlotOperationsPage.OperationSelection;
 
     if page == SlotOperationsPage.OperationSelection: OperationSelectionStep {
         slot: root.slot;
+        details-clicked => {
+            page = SlotOperationsPage.Details;
+        }
+    }
+
+    if page == SlotOperationsPage.Details: SlotDisplayStep {
+        slot: root.slot;
+        back-clicked => {
+            page = SlotOperationsPage.OperationSelection;
+        }
     }
 }
