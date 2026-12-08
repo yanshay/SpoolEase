@@ -2146,7 +2146,7 @@ impl ViewModel {
                         message_box: None,
                     });
                 }
-                self.finish_staging_slot_assignment(&snapshot.id, displaced_spool_id.as_deref(), None);
+                let staged_spool = self.finish_staging_slot_assignment(&snapshot.id, displaced_spool_id.as_deref(), None);
                 self.update_slot_groups_from_selected_printer();
                 let target_printer_id = self.printer_id_for_manager_index(manager_index).unwrap_or_default();
                 ui.invoke_slot_update_succeeded(
@@ -2154,6 +2154,7 @@ impl ViewModel {
                     full_slot_description.to_shared_string(),
                     slot_id.into(),
                     target_printer_id.into(),
+                    staged_spool,
                 );
             }
             Err(err) => {
@@ -2234,13 +2235,15 @@ impl ViewModel {
         enabled && self.stage_unloaded_spool_with_ext(spool_id)
     }
 
-    fn finish_staging_slot_assignment(&self, printer_id: &PrinterId, displaced_spool_id: Option<&str>, removed_spool_id: Option<&str>) {
+    fn finish_staging_slot_assignment(&self, printer_id: &PrinterId, displaced_spool_id: Option<&str>, removed_spool_id: Option<&str>) -> bool {
         self.filament_staging.borrow_mut().clear();
         // A physical removal takes precedence and is not controlled by the replacement setting.
         let staged_removal = displaced_spool_id.is_some() && removed_spool_id.is_some_and(|id| self.stage_unloaded_spool_with_ext(id));
-        if !staged_removal && !self.stage_replaced_slot_spool(printer_id, displaced_spool_id) {
+        let staged_spool = staged_removal || self.stage_replaced_slot_spool(printer_id, displaced_spool_id);
+        if !staged_spool {
             self.ui_weak.unwrap().global::<crate::app::AppState>().invoke_empty_spool_staging();
         }
+        staged_spool
     }
 
     fn ui_dispatch_slot_command(
@@ -2982,11 +2985,11 @@ impl ViewModel {
         weight_left
     }
 
-    fn display_filament_staging_direct(&self, finish_operation: bool) {
+    fn display_filament_staging_direct(&self, finish_operation: bool, announce_scan: bool) {
         let filament_staging_borrow = self.filament_staging.borrow();
         if let Some(ui_spool_info) = self.tag_info_to_ui_spool_info_direct(filament_staging_borrow.full_spool_rec()) {
             let ui = self.ui_weak.clone();
-            if *filament_staging_borrow.origin() == StagingOrigin::Scanned {
+            if *filament_staging_borrow.origin() == StagingOrigin::Scanned && announce_scan {
                 let feedback = Self::ui_scan_auto_weigh_feedback(filament_staging_borrow.scan_auto_weigh.feedback(Instant::now().as_millis()));
                 ui.unwrap()
                     .global::<crate::app::AppState>()
@@ -3006,7 +3009,7 @@ impl ViewModel {
     }
 
     fn display_filament_staging(&self, notify_operation: bool) {
-        self.display_filament_staging_direct(notify_operation);
+        self.display_filament_staging_direct(notify_operation, notify_operation);
     }
 
     fn dispatch_async_task(&self, async_task_request: AppAsyncTaskRequest) -> Result<(), String> {
@@ -3302,7 +3305,8 @@ impl ViewModel {
                         .borrow_mut()
                         .set_spool_record(spool_rec, StagingOrigin::Scanned);
                     view_model.borrow().filament_staging.borrow_mut().set_scanned_tag_id(Some(tag_id.clone()));
-                    view_model.borrow().display_filament_staging(final_step);
+                    // Record the scan notice even if the linking wizard still has steps left.
+                    view_model.borrow().display_filament_staging_direct(final_step, true);
                     Self::set_staging_rec_ext_async(view_model.clone()).await;
                 }
                 Err(err) => {
@@ -3662,7 +3666,7 @@ impl ViewModel {
             };
             match dispatch_result {
                 Ok(displaced_spool_id) => {
-                    view_model.borrow().stage_replaced_slot_spool(&printer_id, displaced_spool_id.as_deref());
+                    let staged_spool = view_model.borrow().stage_replaced_slot_spool(&printer_id, displaced_spool_id.as_deref());
                     if !full_spool_rec.spool_rec.actual_location.is_empty() {
                         let mut spool_rec = Box::new(full_spool_rec.spool_rec.clone());
                         spool_rec.actual_location = String::new();
@@ -3684,6 +3688,7 @@ impl ViewModel {
                         full_slot_description.into(),
                         slot_id.as_str().into(),
                         target_printer_id.into(),
+                        staged_spool,
                     );
                 }
                 Err(err) => {
@@ -3774,7 +3779,7 @@ impl ViewModel {
                         message_box: None,
                     });
                 }
-                view_model.borrow().finish_staging_slot_assignment(&printer_id, displaced_spool_id.as_deref(), removed_spool_id);
+                let staged_spool = view_model.borrow().finish_staging_slot_assignment(&printer_id, displaced_spool_id.as_deref(), removed_spool_id);
 
                 let selected_manager_index = {
                     let view_model_borrow = view_model.borrow();
@@ -3789,6 +3794,7 @@ impl ViewModel {
                     full_slot_description.into(),
                     slot_id.as_str().into(),
                     target_printer_id.into(),
+                    staged_spool,
                 );
             }
             Err(err) => {
@@ -4142,7 +4148,7 @@ impl ViewModel {
         let ui = ui_handle.global::<crate::app::AppState>();
         match result {
             Ok(outcome) => {
-                self.stage_replaced_slot_spool(printer_id, displaced_spool_id);
+                let staged_spool = self.stage_replaced_slot_spool(printer_id, displaced_spool_id);
                 if outcome == SlotConfigurationOutcome::SpoolAssigned
                     && let Some(mut spool) = self.store.get_spool_by_id(spool_id)
                     && !spool.actual_location.is_empty()
@@ -4154,7 +4160,9 @@ impl ViewModel {
                     self.update_slot_groups_from_snapshot(&snapshot);
                 }
                 let target_printer_id = self.printer_id_for_manager_index(manager_index).unwrap_or_default();
-                ui.invoke_slot_update_succeeded("Configure".into(), slot_description.into(), slot_id.as_str().into(), target_printer_id.into());
+                ui.invoke_slot_update_succeeded(
+                    "Configure".into(), slot_description.into(), slot_id.as_str().into(), target_printer_id.into(), staged_spool,
+                );
             }
             Err(err) => {
                 ui.invoke_slot_operation_failed("Configure".into(), slot_description.into(), slint::format!("{err:?}"));

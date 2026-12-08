@@ -174,6 +174,12 @@ export enum ControlState {
   PostAction, // can probably be collapsed
 }
 
+export enum PostActionStaging {
+    Unchanged,
+    Scanned,
+    Unloaded,
+}
+
 export enum SpoolScaleState {
   NotAvailable,
   Unknown,
@@ -415,7 +421,7 @@ export global AppState {
 
     in-out property <string> user-message: "Booting ...";
     in-out property <StatusType> user-message-type: StatusType.Normal;
-    out property <string> tag-scanned-message: "Tag Scanned to Staging";
+    out property <PostActionStaging> post-action-staging: PostActionStaging.Unchanged;
     out property <int> scan-result-generation;
     in-out property <ScanAutoWeighFeedback> scan-auto-weigh-feedback;
 
@@ -667,18 +673,24 @@ export global AppState {
             self.user-message-type = StatusType.Normal;
         }
     }
+    function show-post-action(message: string, status: StatusType, staging: PostActionStaging) {
+        self.user-message = message;
+        self.user-message-type = status;
+        self.post-action-staging = staging;
+        self.control-state = ControlState.PostAction;
+    }
+
     public function read-tag-failed(err-txt: string) {
         if self.control-state == ControlState.Reading {
-            self.control-state = ControlState.PostAction;
-            self.user-message = "Scanning Tag Failed\n\{err-txt}";
-            self.user-message-type = StatusType.Error;
+            self.show-post-action("Scanning Tag Failed\n\{err-txt}", StatusType.Error, PostActionStaging.Unchanged);
         }
     }
     public function read-tag-succeeded(ui-spool-info: UiSpoolRecordDisplay, final-step: bool, feedback: ScanAutoWeighFeedback) {
         self.spool-staging-state = SpoolStagingState.Scanned;
         self.spool-staging-info = ui-spool-info;
-        self.user-message = self.tag-scanned-message;
+        self.user-message = "Tag Scanned to Staging";
         self.user-message-type = StatusType.Success;
+        self.post-action-staging = PostActionStaging.Scanned;
         start-highlight-staging();
         if final-step {
             self.scan-result-generation += 1;
@@ -690,9 +702,7 @@ export global AppState {
     public function tag-unloaded(ui-spool-info: UiSpoolRecordDisplay) {
         self.spool-staging-state = SpoolStagingState.Unloaded;
         self.spool-staging-info = ui-spool-info;
-        self.control-state = ControlState.PostAction;
-        self.user-message = "Tag Unloaded to Staging";
-        self.user-message-type = StatusType.Normal;
+        self.show-post-action("Tag Unloaded to Staging", StatusType.Normal, PostActionStaging.Unloaded);
         start-highlight-staging();
     }
 
@@ -751,33 +761,24 @@ export global AppState {
     }
 
     public function encoding-succeeded() {
-        self.control-state = ControlState.PostAction;
-        self.user-message = "Encoding Succeeded";
-        self.user-message-type = StatusType.Success;
+        self.show-post-action("Encoding Succeeded", StatusType.Success, PostActionStaging.Unchanged);
     }
 
     public function erasing-succeeded() {
-        self.control-state = ControlState.PostAction;
-        self.user-message = "Erasing Succeeded";
-        self.user-message-type = StatusType.Success;
+        self.show-post-action("Erasing Succeeded", StatusType.Success, PostActionStaging.Unchanged);
     }
 
     public function slot-operation-failed(operation: string, configured-entity: string, err-txt: string) {
-        self.control-state = ControlState.PostAction;
-        self.user-message = "Failed to " + operation + "\n\{configured-entity}\n\{err-txt}";
-        self.user-message-type = StatusType.Error;
+        self.show-post-action("Failed to " + operation + "\n\{configured-entity}\n\{err-txt}", StatusType.Error, PostActionStaging.Unchanged);
     }
 
     public function slot-operation-succeeded(operation: string, configured-entity: string) {
-        self.control-state = ControlState.PostAction;
-        self.user-message = operation + " Succeeded\n\{configured-entity}";
-        self.user-message-type = StatusType.Success;
+        self.show-post-action(operation + " Succeeded\n\{configured-entity}", StatusType.Success, PostActionStaging.Unchanged);
     }
 
-    public function slot-update-succeeded(operation: string, configured-entity: string, slot-id: string, printer-id: string) {
-        self.control-state = ControlState.PostAction;
-        self.user-message = operation + " Succeeded\n\{configured-entity}";
-        self.user-message-type = StatusType.Success;
+    public function slot-update-succeeded(operation: string, configured-entity: string, slot-id: string, printer-id: string, staged-spool: bool) {
+        self.show-post-action(operation + " Succeeded\n\{configured-entity}", StatusType.Success,
+            staged-spool ? PostActionStaging.Unloaded : PostActionStaging.Unchanged);
         start-highlight-slot(slot-id);
         if printer-id != "" && printer-id != self.curr-printer-id() {
             self.set-later-curr-printer(printer-id)
@@ -1025,9 +1026,7 @@ export global AppState {
 
     // Called from UI in case of UI timeout, can also be called from backend for timeout case
     public function encoding-timeout() {
-        self.control-state = ControlState.PostAction;
-        self.user-message = "Encoding Tag Timed Out";
-        self.user-message-type = StatusType.Error;
+        self.show-post-action("Encoding Tag Timed Out", StatusType.Error, PostActionStaging.Unchanged);
 
         AppBackend.read-tag-mode();
         // don't call encode-cancel() becasue on timeout we want to show timeout first on display
@@ -1056,9 +1055,7 @@ export global AppState {
     }
 
     public function erasing-timeout() {
-        self.control-state = ControlState.PostAction;
-        self.user-message = "Erasing Tag Timed Out";
-        self.user-message-type = StatusType.Error;
+        self.show-post-action("Erasing Tag Timed Out", StatusType.Error, PostActionStaging.Unchanged);
 
         AppBackend.read-tag-mode();
     }

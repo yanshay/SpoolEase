@@ -1,6 +1,6 @@
 import { FrameworkBackend, FrameworkState } from "framework/framework.slint";
 import { MyButton } from "framework/widgets.slint";
-import { AppConsts, AppBackend, AppState, StatusType, ControlState, SpoolScaleState, SpoolStagingState } from "app.slint";
+import { AppConsts, AppBackend, AppState, StatusType, ControlState, PostActionStaging, SpoolScaleState, SpoolStagingState } from "app.slint";
 import { Utils } from "utils.slint";
 import { SpoolStaging } from "spoolstaging.slint";
 import { ScrollingPills } from "app-widgets.slint";
@@ -22,6 +22,7 @@ export component ControlPanelBase inherits HorizontalLayout {
     callback timeout-clicked2;
     callback manual-clicked2;
     in-out property <int> button1-timeout: 0;
+    in property <bool> button1-show-countdown: true;
     in property <int> button1-keep-open-seconds: 0;
     in property <bool> button1-hold-open: false;
     changed button1-timeout => {
@@ -201,7 +202,8 @@ export component ControlPanelBase inherits HorizontalLayout {
 
     if button1-text != "": MyButton {
         width: button-width;
-        text: button1-text + ((button1-timeout != 0 && !button1-hold-open) ? "\n(\{max(button1-timer-count, button1-keep-open-seconds)})" : "");
+        text: button1-text + ((button1-show-countdown && button1-timeout != 0 && !button1-hold-open)
+            ? "\n(\{max(button1-timer-count, button1-keep-open-seconds)})" : "");
         clicked => {
             // Note: Don't add code here since it won't run on the case of timeout triggering a press
             manual-clicked1();
@@ -359,19 +361,24 @@ export component Reading inherits OperationBase {
 }
 
 export component PostAction inherits ControlPanelBase {
-    property <bool> showing-scan-result: AppState.user-message == AppState.tag-scanned-message;
+    property <bool> showing-scan-result: AppState.post-action-staging == PostActionStaging.Scanned;
+    property <bool> show-clear-staging: AppState.post-action-staging != PostActionStaging.Unchanged
+        && AppState.spool-staging-state != SpoolStagingState.Empty;
     property <int> scan-auto-weigh-seconds: showing-scan-result ? AppState.scan-auto-weigh-feedback.seconds-left : 0;
     property <bool> scan-auto-weigh-triggered: showing-scan-result && AppState.scan-auto-weigh-feedback.triggered;
     property <bool> scan-auto-weigh-active: scan-auto-weigh-seconds > 0 || scan-auto-weigh-triggered;
     property <int> scan-result-generation: AppState.scan-result-generation;
 
     message-lines: [AppState.user-message,
-        scan-auto-weigh-triggered ? "Scan Auto Weigh triggered" : scan-auto-weigh-seconds > 0 ? "Scan Auto Weigh available: \{scan-auto-weigh-seconds} s" : ""];
+        scan-auto-weigh-triggered ? "Scan Auto Weigh triggered"
+            : scan-auto-weigh-seconds > 0 ? "Scan Auto Weigh available: \{scan-auto-weigh-seconds} s"
+            : show-clear-staging && self.button1-timer-count > 0 ? "(\{self.button1-timer-count})" : ""];
     message-type: AppState.user-message-type;
     secondary-message-font-size: FrameworkState.display-width < 500px ? 18px : 20px;
     message-background: scan-auto-weigh-active && !AppState.scan-auto-weigh-feedback.saving ? #e3d4ff : self.default-message-background;
-    button1-text: "Ok";
+    button1-text: show-clear-staging ? "Clear Staging" : "Ok";
     button1-timeout: 10;
+    button1-show-countdown: !show-clear-staging;
     button1-keep-open-seconds: scan-auto-weigh-seconds;
     button1-hold-open: scan-auto-weigh-triggered;
 
@@ -394,7 +401,10 @@ export component PostAction inherits ControlPanelBase {
     }
 
     manual-clicked1 => {
-        if showing-scan-result {
+        // The timer only dismisses the notice; clearing staging requires a tap.
+        if show-clear-staging {
+            AppBackend.clear-staging();
+        } else if showing-scan-result {
             AppBackend.cancel-scan-auto-weigh();
         }
     }
