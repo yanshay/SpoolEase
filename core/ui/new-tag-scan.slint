@@ -35,6 +35,8 @@ enum AddSelection {
 component SpoolDefinitionTagScannedPage inherits Rectangle {
     background: white;
     property <AddSelection> add-selection: None;
+    in property <bool> offer-empty-weight;
+    callback preview-requested;
 
     function pressed(operation: AddSelection) {
         add-selection = (operation == AddSelection.Yes) ? AddSelection.Yes : AddSelection.No;
@@ -86,11 +88,12 @@ component SpoolDefinitionTagScannedPage inherits Rectangle {
             next-enabled: add-selection != AddSelection.None;
             next-clicked => {
                 if add-selection == AddSelection.Yes {
-                   // Switch to SpoolDisplay to show the scanned spool information
-                   if AppState.is-two-sided-definition() {
+                    if AppState.is-two-sided-definition() {
                         AppState.new-tag-scan-page = NewTagScanPage.DefinitionSpoolTypeSelection;
+                    } else if root.offer-empty-weight {
+                        AppState.new-tag-scan-page = NewTagScanPage.DefinitionEmptySpoolWeight;
                     } else {
-                        AppState.new-tag-scan-page = NewTagScanPage.SpoolDisplay;
+                        root.preview-requested();
                     }
                 } else if add-selection == AddSelection.No {
                     AppState.new-tag-scan-tag-type = NewScannedTagType.SimpleTag;
@@ -122,8 +125,9 @@ component DefinitionSpoolTypePage inherits Rectangle {
     // width: 480px;
     // height: 320px;
     background: white;
-    property <DefinitionSpoolTypeSelection> spool-selection: None;
-    property <NewOrUsedSelection> spool-new-or-used: None;
+    in-out property <DefinitionSpoolTypeSelection> spool-selection;
+    in-out property <NewOrUsedSelection> spool-new-or-used;
+    callback preview-requested;
 
     function pressed(operation: DefinitionSpoolTypeSelection) {
         spool-selection = operation;
@@ -174,7 +178,7 @@ component DefinitionSpoolTypePage inherits Rectangle {
                     type: ButtonType.RadioButton;
                     pushed: spool-selection == DefinitionSpoolTypeSelection.Other;
                     height: 40px;
-                    text: "Other (Can be entered manually later)";
+                    text: "Other (Enter weight manually)";
                     pressed => {
                         pressed(DefinitionSpoolTypeSelection.Other);
                     }
@@ -212,9 +216,14 @@ component DefinitionSpoolTypePage inherits Rectangle {
         WizardButtons {
             next-enabled: spool-selection != DefinitionSpoolTypeSelection.None && spool-new-or-used != NewOrUsedSelection.None;
             next-clicked => {
-                AppState.new-tag-scan-empty-spool-weight = spool-selection == DefinitionSpoolTypeSelection.LowTemp ? (AppState.new-tag-scan-definition-type == "Snapmaker" ? 131 : 250) : spool-selection == DefinitionSpoolTypeSelection.HighTemp ? (AppState.new-tag-scan-definition-type == "Snapmaker" ? 148 : 260) : 0;
-                AppState.new-tag-scan-spool-is-full = spool-new-or-used == NewOrUsedSelection.Used ? false : true;
-                AppState.new-tag-scan-page = NewTagScanPage.SpoolDisplay;
+                AppState.new-tag-scan-spool-is-full = spool-new-or-used == NewOrUsedSelection.New;
+                if spool-selection == DefinitionSpoolTypeSelection.Other {
+                    AppState.new-tag-scan-page = NewTagScanPage.DefinitionEmptySpoolWeight;
+                } else {
+                    let snapmaker = AppState.new-tag-scan-definition-type == "Snapmaker";
+                    AppState.new-tag-scan-empty-spool-weight = spool-selection == DefinitionSpoolTypeSelection.LowTemp ? (snapmaker ? 131 : 250) : (snapmaker ? 148 : 260);
+                    root.preview-requested();
+                }
             }
             back-clicked => {
                 AppState.new-tag-scan-page = NewTagScanPage.SpoolDefinitionTagScanned;
@@ -222,6 +231,38 @@ component DefinitionSpoolTypePage inherits Rectangle {
             cancel-clicked => {
                 AppState.control-state = ControlState.Ready;
             }
+        }
+    }
+}
+
+component DefinitionEmptySpoolWeightStep inherits Rectangle {
+    background: white;
+    in property <int> initial-weight;
+    callback weight-selected(int);
+
+    VerticalLayout {
+        Title { text: "Enter Empty Spool Weight"; }
+
+        HorizontalLayout {
+            alignment: center;
+            padding: 5px;
+
+            num-pad := NumPad {
+                width: 288px;
+                number: root.initial-weight;
+                ok-visible: false;
+            }
+        }
+
+        WizardButtons {
+            back-enabled: true;
+            next-enabled: true;
+            next-text: num-pad.number > 0 ? "" : "Skip";
+            back-clicked => {
+                AppState.new-tag-scan-page = AppState.is-two-sided-definition() ? NewTagScanPage.DefinitionSpoolTypeSelection : NewTagScanPage.SpoolDefinitionTagScanned;
+            }
+            next-clicked => { root.weight-selected(num-pad.number); }
+            cancel-clicked => { AppState.control-state = ControlState.Ready; }
         }
     }
 }
@@ -522,6 +563,7 @@ component SpoolDisplayStep inherits Rectangle {
     in-out property <string> cancel-text: "";
     in-out property <string> next-text: "";
     in property <UiSpoolRecordDisplay> spool-display;
+    in property <NewTagScanPage> definition-back-page;
     property <bool> last-step: !AppState.is-scale-usable-now();
     VerticalLayout {
         SpoolDisplay {
@@ -541,11 +583,7 @@ component SpoolDisplayStep inherits Rectangle {
                 if AppState.new-tag-scan-tag-type == NewScannedTagType.SimpleTag {
                     AppState.new-tag-scan-page = NewTagScanPage.SpoolSelect;
                 } else if AppState.new-tag-scan-tag-type == NewScannedTagType.DefinitionTag {
-                    if AppState.is-two-sided-definition() {
-                        AppState.new-tag-scan-page = NewTagScanPage.DefinitionSpoolTypeSelection;
-                    } else {
-                        AppState.new-tag-scan-page = NewTagScanPage.SpoolDefinitionTagScanned;
-                    }
+                    AppState.new-tag-scan-page = root.definition-back-page;
                 }
             }
             next-clicked => {
@@ -664,7 +702,20 @@ component StatusDisplayPage inherits Rectangle {
 export component NewTagScan inherits Rectangle {
     // width: 480px;
     // height: 320px;
-    property <UiSpoolRecordDisplay> spool-display: AppState.new-tag-scan-tag-type == NewScannedTagType.SimpleTag || AppState.new-tag-scan-spool-id != "" ? AppBackend.get-spool-record-display(AppState.new-tag-scan-spool-id) : AppBackend.get-spool-tag-definition-display(AppState.new-tag-scan-definition-type, AppState.new-tag-scan-definition-info, AppState.new-tag-scan-empty-spool-weight);
+    property <DefinitionSpoolTypeSelection> spool-selection: None;
+    property <NewOrUsedSelection> spool-new-or-used: None;
+    property <int> custom-empty-weight: 0;
+    property <NewTagScanPage> definition-back-page: SpoolDefinitionTagScanned;
+    property <UiSpoolRecordDisplay> tag-display: AppBackend.get-spool-tag-definition-display(AppState.new-tag-scan-definition-type, AppState.new-tag-scan-definition-info, 0);
+    property <UiSpoolRecordDisplay> spool-display: AppState.new-tag-scan-tag-type == NewScannedTagType.SimpleTag || AppState.new-tag-scan-spool-id != ""
+        ? AppBackend.get-spool-record-display(AppState.new-tag-scan-spool-id)
+        : AppState.new-tag-scan-empty-spool-weight == 0 ? tag-display
+        : AppBackend.get-spool-tag-definition-display(AppState.new-tag-scan-definition-type, AppState.new-tag-scan-definition-info, AppState.new-tag-scan-empty-spool-weight);
+
+    function show-definition-preview(back-page: NewTagScanPage) {
+        definition-back-page = back-page;
+        AppState.new-tag-scan-page = NewTagScanPage.SpoolDisplay;
+    }
 
     if AppState.new-tag-scan-page == NewTagScanPage.OperationSelect: oper-select := OperationSelectionStep { }
 
@@ -672,6 +723,7 @@ export component NewTagScan inherits Rectangle {
 
     if AppState.new-tag-scan-page == NewTagScanPage.SpoolDisplay: spool-display := SpoolDisplayStep {
         spool-display: root.spool-display;
+        definition-back-page: root.definition-back-page;
     }
 
     if AppState.new-tag-scan-page == NewTagScanPage.UpdateWeight: update-weight-display := UpdateWeightPage {
@@ -695,9 +747,25 @@ export component NewTagScan inherits Rectangle {
 
     if AppState.new-tag-scan-page == NewTagScanPage.V1TagPrompt: v1-prompt := V1TagPromptStep { }
 
-    if AppState.new-tag-scan-page == NewTagScanPage.SpoolDefinitionTagScanned: spool-definition-tag-scanned := SpoolDefinitionTagScannedPage { }
+    if AppState.new-tag-scan-page == NewTagScanPage.SpoolDefinitionTagScanned: spool-definition-tag-scanned := SpoolDefinitionTagScannedPage {
+        offer-empty-weight: AppState.new-tag-scan-definition-type == "OpenPrintTag" && root.tag-display.missing-empty-spool-weight;
+        preview-requested => { root.show-definition-preview(NewTagScanPage.SpoolDefinitionTagScanned); }
+    }
 
-    if AppState.new-tag-scan-page == NewTagScanPage.DefinitionSpoolTypeSelection: definition-spool-type-selection := DefinitionSpoolTypePage { }
+    if AppState.new-tag-scan-page == NewTagScanPage.DefinitionSpoolTypeSelection: definition-spool-type-selection := DefinitionSpoolTypePage {
+        spool-selection <=> root.spool-selection;
+        spool-new-or-used <=> root.spool-new-or-used;
+        preview-requested => { root.show-definition-preview(NewTagScanPage.DefinitionSpoolTypeSelection); }
+    }
+
+    if AppState.new-tag-scan-page == NewTagScanPage.DefinitionEmptySpoolWeight: empty-spool-weight := DefinitionEmptySpoolWeightStep {
+        initial-weight: root.custom-empty-weight;
+        weight-selected(weight) => {
+            root.custom-empty-weight = weight;
+            AppState.new-tag-scan-empty-spool-weight = weight;
+            root.show-definition-preview(NewTagScanPage.DefinitionEmptySpoolWeight);
+        }
+    }
 
     if AppState.new-tag-scan-page == NewTagScanPage.ImportDefinitionNotice: import-definition-notice := ImportDefinitionNoticePage { }
 

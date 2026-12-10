@@ -2770,6 +2770,7 @@ impl ViewModel {
         tag_definition_info: &str,
         empty_spool_weight: i32,
     ) -> UiSpoolRecordDisplay {
+        let empty_weight_override = (empty_spool_weight > 0).then_some(empty_spool_weight);
         let mut spool_rec = match tag_definition_type {
             SNAPMAKER_TAG_TYPE => {
                 match serde_json::from_str::<SnapmakerTag>(tag_definition_info)
@@ -2789,7 +2790,7 @@ impl ViewModel {
             }
             OPENPRINTTAG_TAG_TYPE => {
                 if let Ok(open_print_tag) = serde_json::from_str::<OpenPrintTagTag>(tag_definition_info) {
-                    match open_print_tag.to_spool_rec() {
+                    match open_print_tag.to_spool_rec(empty_weight_override) {
                         Ok(spool_rec) => spool_rec,
                         Err(_err) => {
                             error!("Error parsing OpenPrintTag tag");
@@ -2812,9 +2813,7 @@ impl ViewModel {
             }
         };
 
-        if empty_spool_weight != 0 {
-            spool_rec.weight_core = Some(empty_spool_weight);
-        }
+        spool_rec.weight_core = empty_weight_override.or(spool_rec.weight_core);
 
         let color_code = spool_rec
             .color_code
@@ -2863,6 +2862,7 @@ impl ViewModel {
             color,
             colors,
             colors_has_alpha,
+            missing_empty_spool_weight: spool_rec.weight_core.is_none(),
             ..Default::default()
         }
     }
@@ -2953,6 +2953,7 @@ impl ViewModel {
             weight_left,
             actual_location,
             assigned_location,
+            missing_empty_spool_weight: spool_rec.weight_core.is_none(),
         }
     }
 
@@ -3169,6 +3170,7 @@ impl ViewModel {
         empty_spool_weight: i32,
         spool_is_full: bool,
     ) {
+        let empty_weight_override = (empty_spool_weight > 0).then_some(empty_spool_weight);
         let (spool_rec, origin_data) = match tag_definition_type.as_str() {
             SNAPMAKER_TAG_TYPE => {
                 if let Ok(tag) = serde_json::from_str::<SnapmakerTag>(&tag_definition_info) {
@@ -3193,7 +3195,7 @@ impl ViewModel {
             }
             OPENPRINTTAG_TAG_TYPE => {
                 if let Ok(openprinttag_tag) = serde_json::from_str::<OpenPrintTagTag>(&tag_definition_info) {
-                    match openprinttag_tag.to_spool_rec() {
+                    match openprinttag_tag.to_spool_rec(empty_weight_override) {
                         Ok(spool_rec) => (Some(spool_rec), Some(OriginData::OpenPrintTagTag { openprinttag_tag })),
                         Err(_err) => {
                             error!("Error parsing OpenPrintTag tag");
@@ -3210,9 +3212,7 @@ impl ViewModel {
             }
         };
         if let Some(mut new_spool_rec) = spool_rec {
-            if empty_spool_weight != 0 {
-                new_spool_rec.weight_core = Some(empty_spool_weight);
-            }
+            new_spool_rec.weight_core = empty_weight_override.or(new_spool_rec.weight_core);
             let new_spool_rec_ext = SpoolRecordExt {
                 tag: None,
                 k_info: None,

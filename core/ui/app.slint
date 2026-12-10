@@ -96,6 +96,7 @@ export struct UiSpoolRecordDisplay {
   actual-location: string,
   assigned-location: string,
   weight-left: string,
+  missing-empty-spool-weight: bool,
 }
 
 export struct UiSlotDisplay {
@@ -283,6 +284,7 @@ export enum NewTagScanPage {
     V1TagPrompt,
     SpoolDefinitionTagScanned, // Bambulab etc.
     DefinitionSpoolTypeSelection,
+    DefinitionEmptySpoolWeight,
     ImportDefinitionNotice,
     DefinitionSecondTag,
 }
@@ -390,7 +392,7 @@ export global AppState {
     in-out property <int> new-tag-scan-spool-id-int: 0; // used for when typing the id
     in-out property <string> new-tag-scan-definition-info: ""; // The actual data (as understdoon by the view_model)
     in-out property <string> new-tag-scan-definition-type: ""; // Bambu Lab, Creatlity, etc.
-    in-out property <int> new-tag-scan-empty-spool-weight: 0; // 0 - not specified, value from Bambu Tag
+    in-out property <int> new-tag-scan-empty-spool-weight: 0; // 0 - keep the tag's value if present
     in-out property <bool> new-tag-scan-spool-is-full: true;
     in-out property <string> second-tag-id: "";
     in-out property <string> second-tag-message: "Scanning for Tag";

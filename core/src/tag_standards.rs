@@ -302,7 +302,7 @@ impl OpenPrintTagTag {
         }
     }
 
-    pub fn to_spool_rec(&self) -> Result<SpoolRecord, String> {
+    pub fn to_spool_rec(&self, empty_weight_override: Option<i32>) -> Result<SpoolRecord, String> {
         if let Ok(ndef_message) = NdefMessage::decode(&self.ndef_bytes) {
             for record in ndef_message.records() {
                 if core::str::from_utf8(record.record_type()) == Ok("application/vnd.openprinttag") {
@@ -355,7 +355,7 @@ impl OpenPrintTagTag {
 
                         let weight_advertised = info.nominal_netto_full_weight.map(|v| v as i32);
 
-                        let weight_core = info.empty_container_weight.map(|v| v as i32);
+                        let weight_core = empty_weight_override.or_else(|| info.empty_container_weight.map(|v| v as i32));
 
                         if let Some(brand_name) = info.brand_name {
                             brand = brand_name.clone();
