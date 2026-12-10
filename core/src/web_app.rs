@@ -47,7 +47,7 @@ use crate::settings;
 use crate::spool_record::{SpoolRecord, SpoolRecordExt};
 use crate::spools_storage::StorageConfig;
 use crate::store::{Store, StoreError};
-use crate::utils::sha256_hex;
+use crate::utils::{deserialize_string_array, serialize_string_array, sha256_hex};
 use crate::view_model::{PrinterInfo, StoreBackupGenerator, StoreBackupPlaintextSink, ViewModel};
 
 #[derive(Clone)]
@@ -1035,11 +1035,7 @@ async fn handle_spools_add_edit(key: &'static RefCell<Vec<u8>>, state: ConsoleAp
     let add_spool_operation = add_spool.id.is_empty();
     let new_spool = SpoolRecord {
         id: add_spool.id,
-        tag_id: if add_spool.tag_id.is_empty() {
-            Vec::new()
-        } else {
-            vec![add_spool.tag_id]
-        },
+        tag_id: add_spool.tag_id,
         material_type: add_spool.material,
         material_subtype: add_spool.subtype,
         color_name: add_spool.color_name,
@@ -2060,7 +2056,8 @@ pub struct DeleteSpoolDTOResponse {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct AddSpoolDTO {
-    pub tag_id: String,
+    #[serde(serialize_with = "serialize_string_array", deserialize_with = "deserialize_string_array")]
+    pub tag_id: Vec<String>,
     pub id: String,
     pub rgba: String,
     pub color_name: String,
@@ -2082,6 +2079,30 @@ pub struct AddSpoolDTO {
     pub td: Option<f32>,
 }
 encrypted_input!(AddSpoolDTO);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inventory_edit_preserves_individual_tag_ids() {
+        for (tag_id, expected) in [
+            ("", &[][..]),
+            ("AABBCCDD", &["AABBCCDD"][..]),
+            ("AABBCCDD;11223344", &["AABBCCDD", "11223344"][..]),
+        ] {
+            let payload = serde_json::json!({
+                "id": "8", "tag_id": tag_id, "core_weight": 240, "label_weight": 1000,
+                "rgba": "AABBCC", "color_name": "", "material": "PLA", "subtype": "",
+                "brand": "Bambu Lab", "note": "", "slicer_filament": "", "full_unused": "n",
+                "assigned_location": "", "actual_location": "", "spools_count": 1,
+            });
+            let edit: AddSpoolDTO = serde_json::from_value(payload).unwrap();
+            assert_eq!(edit.tag_id.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+            assert_eq!(serde_json::to_value(edit).unwrap()["tag_id"], tag_id);
+        }
+    }
+}
 
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct AddSpoolDTOResponse {
