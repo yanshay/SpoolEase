@@ -43,6 +43,8 @@ export component MyButton inherits Rectangle {
     in property <color> released-background: white;
     in property <color> text-color: ButtonStyle.label-color;
     in property <TextHorizontalAlignment> horizontal-alignment: center;
+    in property <TextWrap> wrap: word-wrap;
+    in property <TextOverflow> overflow: clip; // Slint's default; opt in to elide per-button
     callback clicked;
     background: type == ButtonType.Standard ? (enabled ? ButtonStyle.standard : ButtonStyle.disabled) : ((enabled && area.pressed) || pushed ? pushed-background : released-background);
     Text {
@@ -52,7 +54,8 @@ export component MyButton inherits Rectangle {
         text: root.text;
         font-size: ButtonStyle.label-size;
         font-weight: 400 + (enabled && area.pressed && type == ButtonType.Standard ? 500 : 0);
-        wrap: word-wrap;
+        wrap: root.wrap;
+        overflow: root.overflow;
         color: enabled ? text-color : ButtonStyle.disabled-label-color;
     }
 
@@ -555,6 +558,7 @@ export component WizardButtons inherits HorizontalLayout {
     callback cancel-clicked;
     in-out property <string> next-text: "";
     in property <bool> next-placeholder: false;
+    in-out property <string> back-text: "";
     in-out property <string> cancel-text: "";
     in-out property <bool> back-enabled: false;
     in-out property <bool> next-enabled: false;
@@ -563,7 +567,7 @@ export component WizardButtons inherits HorizontalLayout {
 
     height: 56px;
     MyButton {
-        text: "◀ Back";
+        text: back-text == "" ? "◀ Back" : back-text;
         clicked => {
             back-clicked();
         }
