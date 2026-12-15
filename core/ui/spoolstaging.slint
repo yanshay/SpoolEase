@@ -39,6 +39,10 @@ export component SpoolStaging inherits Rectangle {
                 property <color> representative-color: staging-color-count > 0 ? AppState.spool-staging-info.colors[representative-color-index(staging-color-count)] : AppState.spool-staging-info.color;
                 property <color> staging-text-color: Utils.contrasting_color(representative-color);
                 property <length> staging-stripe-width: staging-color-count > 0 ? self.width / staging-color-count : self.width;
+                // material name carries a subtype code ("PLA MAT"): keep it on one line and shrink the font to fit, a wrapped second line pushes the weight line out of the box
+                property <string> material-label: AppState.spool-staging-info.material-short-name;
+                property <float> material-label-em-width: max(1, material-label.character-count) * 0.62;
+                property <length> material-font-size: max(12px, min(20px, (self.width - 6px) / material-label-em-width));
                 background: AppState.spool-staging-state == SpoolStagingState.Empty ? AppConsts.no-color : #00000000;
 
                 if AppState.spool-staging-state != SpoolStagingState.Empty
@@ -95,8 +99,9 @@ export component SpoolStaging inherits Rectangle {
 
                             Text {
                                 horizontal-alignment: center;
-                                font-size: 20px;
-                                text: AppState.spool-staging-info.spool-record.material-type;
+                                font-size: filament-box.material-font-size;
+                                text: filament-box.material-label;
+                                overflow: elide;
                                 color: Utils.contrasting_color(stripe-color);
                             }
 
@@ -131,8 +136,9 @@ export component SpoolStaging inherits Rectangle {
 
                     Text {
                         horizontal-alignment: center;
-                        font-size: 20px;
-                        text: AppState.spool-staging-info.spool-record.material-type;
+                        font-size: filament-box.material-font-size;
+                        text: filament-box.material-label;
+                        overflow: elide;
                         color: filament-box.staging-text-color;
                     }
 

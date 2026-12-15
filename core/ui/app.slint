@@ -97,6 +97,8 @@ export struct UiSpoolRecordDisplay {
   assigned-location: string,
   weight-left: string,
   missing-empty-spool-weight: bool,
+  // material type plus a short subtype code ("PLA MAT", "TPU 95A") for narrow spots like staging
+  material-short-name: string,
 }
 
 export struct UiSlotDisplay {

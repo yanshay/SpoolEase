@@ -228,6 +228,56 @@ impl SpoolRecord {
     pub fn has_valid_tag_id(&self) -> bool {
         !self.tag_id.is_empty()
     }
+
+    /// Material type plus a short code for the subtype, for narrow displays where the full name
+    /// doesn't fit: "PLA MAT" (Matte), "PLA PAL" (Palette), "TPU 95A" (95A HF), "TPU AMS" (for AMS),
+    /// "PLA SIL+" (Silk+). See `short_subtype_code` for when the subtype adds nothing.
+    pub fn short_material_name(&self) -> String {
+        let material_type = self.material_type.trim();
+        let subtype_code = short_subtype_code(&self.material_subtype, material_type);
+        if subtype_code.is_empty() {
+            material_type.to_string()
+        } else {
+            format!("{material_type} {subtype_code}")
+        }
+    }
+}
+
+/// Up to 3 characters naming a material subtype, plus a trailing '+' when the subtype has one:
+/// the first meaningful word, uppercased and cut to 3 ("Matte" -> "MAT", "95A HF" -> "95A",
+/// "for AMS" -> "AMS"). Empty for the default subtype ("Basic") and when the type already
+/// carries the code (type "TPU-AMS" with subtype "for AMS", "PLA-CF" with "CF").
+fn short_subtype_code(material_subtype: &str, material_type: &str) -> String {
+    const FILLER_WORDS: [&str; 4] = ["for", "with", "and", "the"];
+    const DEFAULT_SUBTYPES: [&str; 2] = ["basic", "standard"];
+    const MAX_CODE_LEN: usize = 3;
+
+    let material_subtype = material_subtype.trim();
+    if DEFAULT_SUBTYPES.iter().any(|default_subtype| material_subtype.eq_ignore_ascii_case(default_subtype)) {
+        return String::new();
+    }
+    let Some(word) = material_subtype.split_whitespace().find(|word| {
+        !FILLER_WORDS.iter().any(|filler| word.eq_ignore_ascii_case(filler)) && !word.eq_ignore_ascii_case(material_type)
+    }) else {
+        return String::new();
+    };
+    let mut code: String = word
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(MAX_CODE_LEN)
+        .map(|character| character.to_ascii_uppercase())
+        .collect();
+    if code.is_empty() {
+        return String::new();
+    }
+    let type_already_has_code = material_type.split(['-', ' ']).skip(1).any(|type_part| type_part.eq_ignore_ascii_case(&code));
+    if type_already_has_code {
+        return String::new();
+    }
+    if word.ends_with('+') {
+        code.push('+');
+    }
+    code
 }
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
